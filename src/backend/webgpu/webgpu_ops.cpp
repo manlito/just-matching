@@ -1232,7 +1232,7 @@ class WebGpuOps : public Ops {
                          k.offset / 8, k.stride / 8, v.offset / 8, v.stride / 8);
         return out;
       }
-      if (!ctx_->fp16() && ctx_->sgm_f32() && P >= 16 && S >= 64) {
+      if (!ctx_->fp16() && ctx_->sgm_f32() && P >= 16 && S >= 32) {
         const long long groups = static_cast<long long>(heads) * ((P + 15) / 16);
         ctx_->run_groups("k_attn_sgm_f32", groups, q0.d(), k0.d(), v0.d(), out->d(), P, S, heads, q0.offset, q0.stride,
                          k0.offset, k0.stride, v0.offset, v0.stride);
