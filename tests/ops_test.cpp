@@ -192,6 +192,29 @@ int main(int argc, char** argv) {
       check("attention P" + std::to_string(ps.first) + " S" + std::to_string(ps.second), cpu->attention(qa, ka, va, heads),
             gpu->attention(qb, kb, vb, heads));
     }
+    // Flash attention keeps a running reference per query and rescales when a later key exceeds it. Logits are
+    // slope * (key / 32) + base: the largest one rises from each block of 32 keys to the next, by up to 90, or falls.
+    // Keys of a block tie, so the exact softmax does not depend on how FP16 rounds large logits.
+    for (float base : {0.0f, -1000.0f}) {
+      const int heads = 2, P = 40, N = 250, D = 64;
+      const float slopes[] = {60, 10, 0, 45, -60, 25, 90};
+      std::vector<float> q(static_cast<size_t>(P) * heads * D, 0.0f), k(static_cast<size_t>(N) * heads * D, 0.0f);
+      for (int hd = 0; hd < heads; ++hd) {
+        for (int i = 0; i < P; ++i) {
+          float* row = &q[(static_cast<size_t>(i) * heads + hd) * D];
+          row[0] = 8.0f * slopes[(i + 3 * hd) % 7], row[1] = base;  // attention divides by sqrt(64)
+        }
+        for (int j = 0; j < N; ++j) {
+          float* row = &k[(static_cast<size_t>(j) * heads + hd) * D];
+          row[0] = static_cast<float>(j / 32), row[1] = 8.0f;
+        }
+      }
+      const std::vector<float> v = rnd.values(k.size(), 2.0f);
+      const int c = heads * D;
+      check(base == 0 ? "attention rising logits" : "attention very negative logits",
+            cpu->attention(cpu->upload(q.data(), 1, P, c), cpu->upload(k.data(), 1, N, c), cpu->upload(v.data(), 1, N, c), heads),
+            gpu->attention(gpu->upload(q.data(), 1, P, c), gpu->upload(k.data(), 1, N, c), gpu->upload(v.data(), 1, N, c), heads));
+    }
     for (int side : {8, 32, 64}) {
       const int N = 300, d = 64;
       auto [qa, qb] = both(1, N, d, 1.0f);
