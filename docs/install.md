@@ -45,7 +45,7 @@ This gives the static library `libjmt.a`, the single public header `jmt/jmt.h` a
 
 | Backend | Built when | Notes |
 |---|---|---|
-| CPU | always | Plain C++, multi-threaded. The reference the others are checked against. |
+| CPU | always | Multi-threaded, no dependencies. Uses Accelerate on macOS, and AVX2 or AVX-512 on x86-64, picked at run time (GCC and Clang; with MSVC it runs plain loops, much slower). The reference the others are checked against. |
 | CUDA | the CUDA toolkit (`nvcc`) is found | Needs only the CUDA runtime library: no cuBLAS, no cuDNN. FP16 uses the tensor cores. |
 | Metal | on macOS | Needs only Metal.framework; the shaders are compiled at run time. The fast kernels need macOS 26 (Metal 4); older systems run slower ones, with the same results in FP32. |
 | WebGPU | Dawn's prebuilt release is found | The same source runs natively (Dawn) and in the browser. FP16 needs the adapter's `shader-f16` feature. |

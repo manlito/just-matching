@@ -43,7 +43,8 @@ with early stop on pairs it rejects, as in the original.
 
 ## Build
 
-Needs CMake >= 3.16 and a C++17 compiler. Nothing else for the CPU backend. The Metal backend is built on
+Needs CMake >= 3.16 and a C++17 compiler. Nothing else for the CPU backend, which uses AVX2 or AVX-512 on x86-64
+(picked at run time, `JMT_CPU_SIMD=avx2` or `off` for less; GCC or Clang) and Accelerate on macOS. The Metal backend is built on
 macOS (`-DJMT_METAL=OFF` to leave it out); it uses only Metal.framework and compiles its shaders at run time.
 Its fast kernels need macOS 26 (Metal 4); on older systems it runs slower ones, with the same results in FP32.
 The CUDA backend is built when a CUDA compiler is found (`-DJMT_CUDA=OFF` to leave it out); it needs only

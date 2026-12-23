@@ -141,6 +141,18 @@ if(NOT MSVC)
   target_compile_options(jmt PRIVATE $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Wall;-Wextra>)
 endif()
 
+# x86-64: the CPU backend's kernels, one file per instruction set, each compiled with its own flags and picked at
+# run time. Other compilers and processors use the loops in cpu_ops.cpp.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT EMSCRIPTEN AND NOT MSVC
+   AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+  target_sources(jmt PRIVATE src/backend/cpu/simd_avx2.cpp src/backend/cpu/simd_avx512.cpp)
+  set_source_files_properties(src/backend/cpu/simd_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  set_source_files_properties(src/backend/cpu/simd_avx512.cpp PROPERTIES
+    COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx2;-mfma")
+  target_compile_definitions(jmt PRIVATE JMT_CPU_X86_KERNELS)
+  set(jmt_x86_kernels ON)
+endif()
+
 set(jmt_backends cpu)
 if(JMT_HAVE_CUDA)
   target_sources(jmt PRIVATE src/backend/cuda/cuda_ops.cu)
@@ -277,6 +289,12 @@ if(JMT_BUILD_TESTS)
   add_executable(ops_test tests/ops_test.cpp)
   target_include_directories(ops_test PRIVATE src)
   target_link_libraries(ops_test PRIVATE jmt)
+  if(jmt_x86_kernels)  # the CPU backend's vector kernels against double precision; needs no weights either
+    add_executable(simd_test tests/simd_test.cpp)
+    target_include_directories(simd_test PRIVATE src)
+    target_link_libraries(simd_test PRIVATE jmt)
+    add_test(NAME cpu_simd COMMAND simd_test)
+  endif()
   # flexglue.pth read by the library against the file tools/export_weights.py made from it.
   add_executable(checkpoint_test tests/checkpoint_test.cpp)
   target_include_directories(checkpoint_test PRIVATE src)

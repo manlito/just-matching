@@ -45,6 +45,23 @@ pair, adaptive defaults:
 CUDA on the RTX 2070 Max-Q, the rest on the M5 Pro (WebGPU natively, through Dawn). In Chrome on the M5 Pro a pair
 of the demo's sample set takes 23 ms in FP32 and 19 ms in FP16.
 
+### On an x86-64 CPU
+
+The CPU backend picks AVX-512 or AVX2 at run time. Milliseconds per pair for two image pairs of the demo's samples
+on 4 cores of a cloud Xeon (2.1 GHz, AVX-512, shared machine, so to about 10 %), best run; the matches are the
+same at every level:
+
+| Matcher, keypoints per image | Depth | AVX-512 | pairs/s | AVX2 | pairs/s | Before these kernels |
+|---|---|---|---|---|---|---|
+| LightGlue (ALIKED), 693 and 652 | adaptive | 98 | 10 | 154 | 6.5 | 367 |
+| | fixed | 122 | 8.2 | 204 | 4.9 | 512 |
+| LightGlue (ALIKED), 1545 and 1458 | adaptive | 152 | 6.6 | 230 | 4.3 | 627 |
+| | fixed | 377 | 2.7 | 585 | 1.7 | 2009 |
+| LighterGlue (XFeat), 4096 and 4096 | adaptive | 290 | 3.4 | 477 | 2.1 | 1397 |
+| | fixed | 384 | 2.6 | 658 | 1.5 | 1996 |
+
+With MSVC the CPU backend has no vector kernels and is many times slower.
+
 ## FlexGlue
 
 ### Agreement with the original
@@ -129,7 +146,7 @@ On an RTX 2070 Max-Q laptop (CUDA 13.2, PyTorch 2.15):
 WebGPU is native Dawn (using WebGPU subgroups and, in FP32, Dawn's `chromium_experimental_subgroup_matrix`
 extension where supported; in Chrome on the same M5 Pro a pair takes 500 ms in FP32 and 335 ms in FP16 at 512 px
 and 9 layers, about 140 and 95 ms at 384 px and 5 layers). The CPU backend runs on all cores of the M5 Pro
-(using Accelerate's `cblas_sgemm` on Apple platforms, with a packed NEON/AVX2/scalar fallback elsewhere).
+(using Accelerate's `cblas_sgemm` on Apple platforms, with packed NEON, AVX2 or AVX-512 kernels elsewhere).
 
 With early stop, a pair stopped after layer 2 costs about a quarter of a full one: 21 ms on Metal in FP16 and
 70 ms on WebGPU in FP16, against 75 and 266 ms.

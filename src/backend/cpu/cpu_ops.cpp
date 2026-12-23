@@ -1,11 +1,12 @@
 // Optimized CPU backend: persistent work-stealing thread pool, 64-byte aligned buffer pool,
 // zero-copy strided slices, fused ops, tiled Flash Attention, SIMD elementwise/norm/dwconv7
-// kernels (NEON on arm64, runtime-dispatched AVX2 on x86_64, scalar fallback), and BLAS
-// (Accelerate on Apple, packed-weight blocked SIMD GEMM elsewhere).
+// kernels (NEON on arm64, AVX2 or AVX-512 on x86_64 picked at run time from simd_kernels.h, scalar
+// fallback), and BLAS (Accelerate on Apple, packed-weight blocked SIMD GEMM elsewhere).
 //
 // Environment:
 //   JMT_CPU_PROFILE=1  print per-operation wall time when the backend is destroyed
 //   JMT_CPU_BLAS=0     disable Accelerate BLAS on Apple (use hand-written SIMD GEMM)
+//   JMT_CPU_SIMD=L     x86_64: avx2 or off, to use less than the processor has
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -36,11 +37,8 @@
 #define JMT_CPU_NEON 0
 #endif
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <immintrin.h>
-#define JMT_CPU_AVX2 1
-#else
-#define JMT_CPU_AVX2 0
+#if defined(JMT_CPU_X86_KERNELS)
+#include "backend/cpu/simd_kernels.h"
 #endif
 
 #if defined(_WIN32)
@@ -54,6 +52,23 @@
 #include "core/readout.h"
 
 namespace jmt {
+
+#if defined(JMT_CPU_X86_KERNELS)
+const SimdKernels* simd_kernels() {
+  static const SimdKernels* const picked = []() -> const SimdKernels* {
+    const char* env = std::getenv("JMT_CPU_SIMD");
+    const std::string level = env ? env : "";
+    if (level == "off") return nullptr;
+    __builtin_cpu_init();
+    if (level != "avx2" && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") && simd_kernels_avx512())
+      return simd_kernels_avx512();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") ? simd_kernels_avx2() : nullptr;
+  }();
+  return picked;
+}
+#endif
+
 namespace {
 
 // ---------------------------------------------------------------------------------------------
@@ -265,6 +280,14 @@ struct ScopedSingleThreadBlas {
 #endif
 };
 
+inline void cpu_relax() {
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+  __builtin_ia32_pause();
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+  __asm__ __volatile__("yield");
+#endif
+}
+
 class ThreadPool {
  public:
   explicit ThreadPool(int threads) : threads_(std::max(1, threads)) {
@@ -334,10 +357,24 @@ class ThreadPool {
     }
     cv_.notify_all();
     task();
-    while (remaining_.load(std::memory_order_acquire) > 0) {
-      std::this_thread::yield();
+    for (int spin = 0; remaining_.load(std::memory_order_acquire) > 0; ++spin) {
+      if (spin < 1024) cpu_relax();
+      else std::this_thread::yield();
     }
     task_ = nullptr;
+  }
+
+  // Waits up to about 50 us for the next task: waking a sleeping thread costs as much as a small operation.
+  uint64_t spin_for_work(uint64_t seen) const {
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+      for (int i = 0; i < 64; ++i) {
+        const uint64_t g = gen_.load(std::memory_order_acquire);
+        if (g != seen) return g;
+        cpu_relax();
+      }
+      if (std::chrono::steady_clock::now() - start > std::chrono::microseconds(50)) return seen;
+    }
   }
 
   void worker_loop() {
@@ -347,10 +384,7 @@ class ThreadPool {
       uint64_t g = gen_.load(std::memory_order_acquire);
       if (g == seen) {
         // Brief spin to absorb back-to-back ops without kernel sleep latency.
-        for (int spin = 0; spin < 256; ++spin) {
-          g = gen_.load(std::memory_order_acquire);
-          if (g != seen) break;
-        }
+        g = spin_for_work(seen);
         if (g == seen) {
           std::unique_lock<std::mutex> lock(mu_);
           cv_.wait(lock, [&] { return gen_.load(std::memory_order_acquire) != seen || stop_; });
@@ -377,6 +411,19 @@ class ThreadPool {
 // ---------------------------------------------------------------------------------------------
 // SIMD math helpers (exp, erf/GELU, activations, dot products)
 // ---------------------------------------------------------------------------------------------
+
+#if defined(JMT_CPU_X86_KERNELS)
+#define JMT_CPU_X86 1
+const SimdKernels* const kSimd = simd_kernels();  // null: the scalar loops
+static_assert(static_cast<int>(SimdAct::None) == static_cast<int>(Act::None) &&
+              static_cast<int>(SimdAct::Gelu) == static_cast<int>(Act::Gelu) &&
+              static_cast<int>(SimdAct::Relu) == static_cast<int>(Act::Relu), "SimdAct mirrors Act");
+inline SimdAct simd_act(Act act) { return static_cast<SimdAct>(act); }
+#else
+#define JMT_CPU_X86 0
+#endif
+
+constexpr float kLog2E = 1.44269504088896341f;
 
 inline float erf_approx_scalar(float x) {
   const float a = std::fabs(x);
@@ -438,61 +485,18 @@ inline float32x4_t neon_gelu4(float32x4_t v) {
 }
 #endif
 
-#if JMT_CPU_AVX2
-inline bool cpu_has_avx2() {
-  static const bool has = [] {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0;
-  }();
-  return has;
-}
-
-__attribute__((target("avx2,fma")))
-inline __m256 avx2_exp8(__m256 x) {
-  const __m256 max_x = _mm256_set1_ps(88.3762626647949f);
-  const __m256 min_x = _mm256_set1_ps(-87.33654475f);
-  const __m256 underflow = _mm256_cmp_ps(x, min_x, _CMP_LT_OQ);
-  x = _mm256_min_ps(_mm256_max_ps(x, min_x), max_x);
-  const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-  __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
-  r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
-  __m256 p = _mm256_set1_ps(0.001388894908637762f);
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.008333367295563221f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.04166664183139801f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.1666666567325592f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
-  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
-  __m256i ni = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
-  __m256 res = _mm256_mul_ps(p, _mm256_castsi256_ps(ni));
-  return _mm256_blendv_ps(res, _mm256_setzero_ps(), underflow);
-}
-
-__attribute__((target("avx2,fma")))
-inline __m256 avx2_gelu8(__m256 v) {
-  const __m256 z = _mm256_mul_ps(v, _mm256_set1_ps(0.70710678118654752440f));
-  const __m256 sign_mask = _mm256_set1_ps(-0.0f);
-  const __m256 a = _mm256_andnot_ps(sign_mask, z);
-  const __m256 t = _mm256_div_ps(_mm256_set1_ps(1.0f), _mm256_fmadd_ps(a, _mm256_set1_ps(0.3275911f), _mm256_set1_ps(1.0f)));
-  __m256 poly = _mm256_set1_ps(1.061405429f);
-  poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(-1.453152027f));
-  poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(1.421413741f));
-  poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(-0.284496736f));
-  poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(0.254829592f));
-  poly = _mm256_mul_ps(poly, t);
-  const __m256 e = avx2_exp8(_mm256_xor_ps(_mm256_mul_ps(a, a), sign_mask));
-  const __m256 y = _mm256_fnmadd_ps(poly, e, _mm256_set1_ps(1.0f));
-  const __m256 erf_v = _mm256_xor_ps(y, _mm256_and_ps(z, sign_mask));
-  return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), v), _mm256_add_ps(_mm256_set1_ps(1.0f), erf_v));
-}
-#endif
-
 // Applies optional bias, activation, and residual in-place on a contiguous block Y (rows, cols).
 inline void apply_epilogue(float* Y, int rows, int cols, const float* bias, Act act, const float* residual, int res_stride) {
   if (!bias && act == Act::None && !residual) return;
   for (int r = 0; r < rows; ++r) {
     float* y = Y + static_cast<size_t>(r) * cols;
     const float* res = residual ? residual + static_cast<size_t>(r) * res_stride : nullptr;
+#if JMT_CPU_X86
+    if (kSimd) {
+      kSimd->epilogue(y, cols, bias, simd_act(act), res);
+      continue;
+    }
+#endif
     int j = 0;
 #if JMT_CPU_NEON
     const float32x4_t zero = vdupq_n_f32(0.0f);
@@ -517,6 +521,9 @@ inline void apply_epilogue(float* Y, int rows, int cols, const float* bias, Act 
 
 // Fast dot product of two contiguous float arrays.
 inline float dot_f32(const float* a, const float* b, int n) {
+#if JMT_CPU_X86
+  if (kSimd) return kSimd->dot(a, b, n);
+#endif
   int i = 0;
   float sum = 0.0f;
 #if JMT_CPU_NEON
@@ -534,7 +541,7 @@ inline float dot_f32(const float* a, const float* b, int n) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Portable packed-weight SIMD GEMM microkernels (NEON 6x12, AVX2 6x16, scalar fallback)
+// Portable packed-weight SIMD GEMM microkernels (NEON 6x12, AVX2 6x16, AVX-512 14x32, scalar fallback)
 // Used on non-Apple platforms, Wasm, or when JMT_CPU_BLAS=0.
 // ---------------------------------------------------------------------------------------------
 
@@ -582,50 +589,14 @@ inline void microkernel_neon_6x12(int mr, int kc, const float* A, int lda, const
     vst1q_f32(cr + 8, vaddq_f32(vld1q_f32(cr + 8), rows[r][2]));
   }
 }
+#elif JMT_CPU_X86
+const int kPanelN = kSimd ? kSimd->panel_n : 16;
+const int kMicroM = kSimd ? kSimd->micro_m : 6;
 #else
 constexpr int kPanelN = 16;
 constexpr int kMicroM = 6;
 #endif
-
-#if JMT_CPU_AVX2
-__attribute__((target("avx2,fma")))
-inline void microkernel_avx2_6x16(int mr, int kc, const float* A, int lda, const float* Bp, float* C, int ldc) {
-  __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
-  __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
-  __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
-  __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
-  __m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
-  __m256 c50 = _mm256_setzero_ps(), c51 = _mm256_setzero_ps();
-  const float* a0 = A;
-  const float* a1 = A + (mr > 1 ? lda : 0);
-  const float* a2 = A + (mr > 2 ? 2 * lda : 0);
-  const float* a3 = A + (mr > 3 ? 3 * lda : 0);
-  const float* a4 = A + (mr > 4 ? 4 * lda : 0);
-  const float* a5 = A + (mr > 5 ? 5 * lda : 0);
-  for (int k = 0; k < kc; ++k) {
-    const __m256 b0 = _mm256_loadu_ps(Bp + k * 16);
-    const __m256 b1 = _mm256_loadu_ps(Bp + k * 16 + 8);
-    __m256 av = _mm256_broadcast_ss(a0 + k);
-    c00 = _mm256_fmadd_ps(b0, av, c00); c01 = _mm256_fmadd_ps(b1, av, c01);
-    av = _mm256_broadcast_ss(a1 + k);
-    c10 = _mm256_fmadd_ps(b0, av, c10); c11 = _mm256_fmadd_ps(b1, av, c11);
-    av = _mm256_broadcast_ss(a2 + k);
-    c20 = _mm256_fmadd_ps(b0, av, c20); c21 = _mm256_fmadd_ps(b1, av, c21);
-    av = _mm256_broadcast_ss(a3 + k);
-    c30 = _mm256_fmadd_ps(b0, av, c30); c31 = _mm256_fmadd_ps(b1, av, c31);
-    av = _mm256_broadcast_ss(a4 + k);
-    c40 = _mm256_fmadd_ps(b0, av, c40); c41 = _mm256_fmadd_ps(b1, av, c41);
-    av = _mm256_broadcast_ss(a5 + k);
-    c50 = _mm256_fmadd_ps(b0, av, c50); c51 = _mm256_fmadd_ps(b1, av, c51);
-  }
-  const __m256 rows[6][2] = {{c00, c01}, {c10, c11}, {c20, c21}, {c30, c31}, {c40, c41}, {c50, c51}};
-  for (int r = 0; r < mr; ++r) {
-    float* cr = C + static_cast<size_t>(r) * ldc;
-    _mm256_storeu_ps(cr, _mm256_add_ps(_mm256_loadu_ps(cr), rows[r][0]));
-    _mm256_storeu_ps(cr + 8, _mm256_add_ps(_mm256_loadu_ps(cr + 8), rows[r][1]));
-  }
-}
-#endif
+constexpr int kMaxTile = 14 * 32;  // floats of the largest microkernel's tile
 
 #if !JMT_CPU_NEON
 inline void microkernel_scalar(int mr, int nr, int kc, const float* A, int lda, const float* Bp, int ldb, float* C, int ldc) {
@@ -672,6 +643,23 @@ inline void pack_b_notrans(const float* B, int K, int N, int ldb, float* packed)
 // Single-threaded SIMD GEMM on a row block: C (M, N) = beta * C + alpha * A (M, K) * B_packed.
 inline void gemm_packed_block(int M, int N, int K, float alpha, const float* A, int lda, const float* B_packed,
                               float beta, float* C, int ldc) {
+  const int panels = (N + kPanelN - 1) / kPanelN;
+  const int KC = 256;
+#if JMT_CPU_X86
+  if (kSimd && (beta == 0.0f || beta == 1.0f)) {
+    for (int k0 = 0; k0 < K; k0 += KC) {
+      const int kc = std::min(KC, K - k0);
+      for (int p = 0; p < panels; ++p) {
+        const int n0 = p * kPanelN;
+        const float* Bp = B_packed + (static_cast<size_t>(p) * K + k0) * kPanelN;
+        for (int r0 = 0; r0 < M; r0 += kMicroM)
+          kSimd->gemm(std::min(kMicroM, M - r0), std::min(kPanelN, N - n0), kc, alpha, A + static_cast<size_t>(r0) * lda + k0,
+                      lda, Bp, C + static_cast<size_t>(r0) * ldc + n0, ldc, k0 > 0 || beta == 1.0f);
+      }
+    }
+    return;
+  }
+#endif
   if (beta == 0.0f) {
     for (int r = 0; r < M; ++r) std::memset(C + static_cast<size_t>(r) * ldc, 0, static_cast<size_t>(N) * sizeof(float));
   } else if (beta != 1.0f) {
@@ -680,9 +668,7 @@ inline void gemm_packed_block(int M, int N, int K, float alpha, const float* A, 
       for (int j = 0; j < N; ++j) cr[j] *= beta;
     }
   }
-  const int panels = (N + kPanelN - 1) / kPanelN;
-  const int KC = 256;
-  float tmp[kMicroM * kPanelN];
+  float tmp[kMaxTile];
   for (int k0 = 0; k0 < K; k0 += KC) {
     const int kc = std::min(KC, K - k0);
     for (int p = 0; p < panels; ++p) {
@@ -695,9 +681,6 @@ inline void gemm_packed_block(int M, int N, int K, float alpha, const float* A, 
         if (nr == kPanelN && alpha == 1.0f) {
 #if JMT_CPU_NEON
           microkernel_neon_6x12(mr, kc, Ap, lda, Bp, C + static_cast<size_t>(r0) * ldc + n0, ldc);
-#elif JMT_CPU_AVX2
-          if (cpu_has_avx2()) microkernel_avx2_6x16(mr, kc, Ap, lda, Bp, C + static_cast<size_t>(r0) * ldc + n0, ldc);
-          else microkernel_scalar(mr, nr, kc, Ap, lda, Bp, kPanelN, C + static_cast<size_t>(r0) * ldc + n0, ldc);
 #else
           microkernel_scalar(mr, nr, kc, Ap, lda, Bp, kPanelN, C + static_cast<size_t>(r0) * ldc + n0, ldc);
 #endif
@@ -705,9 +688,6 @@ inline void gemm_packed_block(int M, int N, int K, float alpha, const float* A, 
           std::memset(tmp, 0, sizeof(tmp));
 #if JMT_CPU_NEON
           microkernel_neon_6x12(mr, kc, Ap, lda, Bp, tmp, kPanelN);
-#elif JMT_CPU_AVX2
-          if (cpu_has_avx2()) microkernel_avx2_6x16(mr, kc, Ap, lda, Bp, tmp, kPanelN);
-          else microkernel_scalar(mr, nr, kc, Ap, lda, Bp, kPanelN, tmp, kPanelN);
 #else
           microkernel_scalar(mr, nr, kc, Ap, lda, Bp, kPanelN, tmp, kPanelN);
 #endif
@@ -917,6 +897,12 @@ class CpuOps : public Ops {
               if (sx < 0 || sx >= w) continue;
               const float* in = x.row(sy * w + sx);
               const float* t = tbase + static_cast<size_t>(ky * 7 + kx) * c;
+#if JMT_CPU_X86
+              if (kSimd) {
+                kSimd->mul_add(t, in, o, c);
+                continue;
+              }
+#endif
               int ch = 0;
 #if JMT_CPU_NEON
               for (; ch + 8 <= c; ch += 8) {
@@ -937,6 +923,14 @@ class CpuOps : public Ops {
           float* o1 = o0 + c;
           float* o2 = o0 + 2 * c;
           float* o3 = o0 + 3 * c;
+#if JMT_CPU_X86
+          if (kSimd) {
+            const float* rows[7];
+            for (int ky = 0; ky < 7; ++ky) rows[ky] = x.row((y + ky - 3) * w + (xo - 3));
+            kSimd->dwconv7x4(rows, static_cast<size_t>(x_stride), tbase, bptr, c, o0);
+            continue;
+          }
+#endif
           int ch = 0;
 #if JMT_CPU_NEON
           for (; ch + 4 <= c; ch += 4) {
@@ -1072,6 +1066,13 @@ class CpuOps : public Ops {
       for (int r = begin; r < end; ++r) {
         const float* in = x.row(r);
         float* o = out->row(r);
+#if JMT_CPU_X86
+        if (kSimd) {
+          std::memcpy(o, in, static_cast<size_t>(x.c) * sizeof(float));
+          kSimd->epilogue(o, x.c, nullptr, SimdAct::Gelu, nullptr);
+          continue;
+        }
+#endif
         int j = 0;
 #if JMT_CPU_NEON
         for (; j + 4 <= x.c; j += 4) vst1q_f32(o + j, neon_gelu4(vld1q_f32(in + j)));
@@ -1183,6 +1184,13 @@ class CpuOps : public Ops {
           const float *p00 = x.row(y0 * x.w + x0s[xo]), *p01 = x.row(y0 * x.w + x1s[xo]);
           const float *p10 = x.row(y1 * x.w + x0s[xo]), *p11 = x.row(y1 * x.w + x1s[xo]);
           float* o = out->row(y * out_w + xo);
+#if JMT_CPU_X86
+          if (kSimd) {
+            const float weights[4] = {w00, w01, w10, w11};
+            kSimd->blend4(p00, p01, p10, p11, weights, o, x.c);
+            continue;
+          }
+#endif
           int ch = 0;
 #if JMT_CPU_NEON
           const float32x4_t v00 = vdupq_n_f32(w00), v01 = vdupq_n_f32(w01);
@@ -1281,18 +1289,18 @@ class CpuOps : public Ops {
     auto out = make(q.h, q.w, q.c);
     if (P == 0 || S == 0) return out;
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
-#if JMT_CPU_NEON
-    const float scale2 = scale * 1.44269504088896341f;
-#else
-    const float scale2 = scale;
-#endif
+    const float scale2 = scale * kLog2E;  // the softmax is computed with powers of 2
 
-    // Extract contiguous per-head K (heads, S, D) and V (heads, S, D) unless already contiguous with 1 head.
+    // Per head: K and V contiguous for BLAS (as they are when there is one head), packed in panels otherwise.
     const bool direct_kv = (heads == 1 && k.contiguous() && v.contiguous());
-    CpuPtr kh_buf, vh_buf;
-    const float* kh_base = direct_kv ? k.data() : nullptr;
-    const float* vh_base = direct_kv ? v.data() : nullptr;
-    if (!direct_kv) {
+    CpuPtr kh_buf, vh_buf, k_packed, v_packed;
+    [[maybe_unused]] const float* kh_base = direct_kv ? k.data() : nullptr;
+    [[maybe_unused]] const float* vh_base = direct_kv ? v.data() : nullptr;
+    const int BK = std::min(use_blas_ ? 512 : 256, S);
+    const int k_tiles = (S + BK - 1) / BK;
+    const size_t k_tile_stride = static_cast<size_t>((BK + kPanelN - 1) / kPanelN) * D * kPanelN;
+    const size_t v_tile_stride = static_cast<size_t>((D + kPanelN - 1) / kPanelN) * BK * kPanelN;
+    if (use_blas_ && !direct_kv) {
       kh_buf = make(heads, S, D);
       vh_buf = make(heads, S, D);
       kh_base = kh_buf->data();
@@ -1309,34 +1317,19 @@ class CpuOps : public Ops {
           }
         }
       });
-    }
-
-    // For non-BLAS path, pack K and V panels per head once across threads.
-    std::vector<float> k_packed_all, v_packed_all;
-    const int BK = std::min(use_blas_ ? 512 : 256, S);
-    const int k_tiles = (S + BK - 1) / BK;
-    const int k_panels_per_tile = (BK + kPanelN - 1) / kPanelN;
-    const int v_panels = (D + kPanelN - 1) / kPanelN;
-    const size_t k_tile_stride = static_cast<size_t>(k_panels_per_tile) * D * kPanelN;
-    const size_t v_tile_stride = static_cast<size_t>(v_panels) * BK * kPanelN;
-    if (!use_blas_) {
-      k_packed_all.resize(static_cast<size_t>(heads) * k_tiles * k_tile_stride);
-      v_packed_all.resize(static_cast<size_t>(heads) * k_tiles * v_tile_stride);
+    } else if (!use_blas_) {
+      k_packed = make(heads, k_tiles, static_cast<int>(k_tile_stride));
+      v_packed = make(heads, k_tiles, static_cast<int>(v_tile_stride));
       tp_.parallel_chunks(heads * k_tiles, 1, [&](int b, int e) {
         for (int idx = b; idx < e; ++idx) {
-          const int hd = idx / k_tiles;
-          const int kt = idx % k_tiles;
-          const int s0 = kt * BK;
-          const int sn = std::min(BK, S - s0);
-          pack_b_trans(kh_base + (static_cast<size_t>(hd) * S + s0) * D, sn, D, D,
-                       k_packed_all.data() + static_cast<size_t>(idx) * k_tile_stride);
-          pack_b_notrans(vh_base + (static_cast<size_t>(hd) * S + s0) * D, sn, D, D,
-                         v_packed_all.data() + static_cast<size_t>(idx) * v_tile_stride);
+          const int hd = idx / k_tiles, s0 = (idx % k_tiles) * BK, sn = std::min(BK, S - s0);
+          pack_b_trans(k.row(s0) + hd * D, sn, D, k.stride, k_packed->row(idx));
+          pack_b_notrans(v.row(s0) + hd * D, sn, D, v.stride, v_packed->row(idx));
         }
       });
     }
 
-    const int BQ = (use_blas_ && P * heads >= threads_ * 256) ? 128 : 64;
+    const int BQ = (use_blas_ && P * heads >= threads_ * 256) ? 128 : 64 / kMicroM * kMicroM;
     const int q_blocks = (P + BQ - 1) / BQ;
     const int total_tasks = heads * q_blocks;
 
@@ -1379,7 +1372,7 @@ class CpuOps : public Ops {
           } else
 #endif
           {
-            const float* kp_tile = k_packed_all.data() + (static_cast<size_t>(hd) * k_tiles + kt) * k_tile_stride;
+            const float* kp_tile = k_packed->row(hd * k_tiles + kt);
             gemm_packed_block(pm, sn, D, scale2, q_blk.data(), D, kp_tile, 0.0f, s_blk.data(), sn);
           }
 
@@ -1388,6 +1381,9 @@ class CpuOps : public Ops {
             float* sr = s_blk.data() + static_cast<size_t>(r) * sn;
             float tile_max = sr[0];
             int j = 1;
+#if JMT_CPU_X86
+            if (kSimd) tile_max = kSimd->max(sr, sn), j = sn;
+#endif
 #if JMT_CPU_NEON
             if (sn >= 16) {
               float32x4_t m0 = vld1q_f32(sr), m1 = vld1q_f32(sr + 4);
@@ -1413,11 +1409,7 @@ class CpuOps : public Ops {
             const float new_max = std::max(old_max, tile_max);
             if (new_max > old_max) {
               if (old_max != -INFINITY) {
-#if JMT_CPU_NEON
                 const float shrink = std::exp2(old_max - new_max);
-#else
-                const float shrink = std::exp(old_max - new_max);
-#endif
                 row_sum[r] *= shrink;
                 float* orow = o_blk.data() + static_cast<size_t>(r) * D;
                 int c = 0;
@@ -1462,8 +1454,11 @@ class CpuOps : public Ops {
               sum += ev;
             }
 #else
+#if JMT_CPU_X86
+            if (kSimd) sum = kSimd->exp2_sum(sr, sn, new_max), j = sn;
+#endif
             for (; j < sn; ++j) {
-              const float ev = std::exp(sr[j] - new_max);
+              const float ev = std::exp2(sr[j] - new_max);
               sr[j] = ev;
               sum += ev;
             }
@@ -1479,7 +1474,7 @@ class CpuOps : public Ops {
           } else
 #endif
           {
-            const float* vp_tile = v_packed_all.data() + (static_cast<size_t>(hd) * k_tiles + kt) * v_tile_stride;
+            const float* vp_tile = v_packed->row(hd * k_tiles + kt);
             gemm_packed_block(pm, D, sn, 1.0f, s_blk.data(), sn, vp_tile, 1.0f, o_blk.data(), D);
           }
         }
@@ -1518,15 +1513,11 @@ class CpuOps : public Ops {
     std::vector<float> row_lse(M), col_lse(N), ls0(M), ls1(N);
 
     // Pack b for non-BLAS path if needed.
-    std::vector<float> b_packed;
-    if (!use_blas_) {
-      const int panels = (N + kPanelN - 1) / kPanelN;
-      b_packed.resize(static_cast<size_t>(panels) * d * kPanelN);
-      pack_b_trans(b.row(0), N, d, b.stride, b_packed.data());
-    }
+    CpuPtr b_packed;
+    if (!use_blas_) b_packed = pack_rows(b);
 
     // 1. Compute S = scale * A * B^T and row_lse + ls0 in the same pass while S rows are hot in cache!
-    const int MR = 64;
+    const int MR = 64 / kMicroM * kMicroM;
     {
       [[maybe_unused]] ScopedSingleThreadBlas blas_guard;
       tp_.parallel_chunks(M, MR, [&](int r0, int r1) {
@@ -1539,10 +1530,18 @@ class CpuOps : public Ops {
         } else
 #endif
         {
-          gemm_packed_block(bm, N, d, scale, a.row(r0), a.stride, b_packed.data(), 0.0f, s_blk, N);
+          gemm_packed_block(bm, N, d, scale, a.row(r0), a.stride, b_packed->data(), 0.0f, s_blk, N);
         }
         for (int i = r0; i < r1; ++i) {
           const float* r = s + static_cast<size_t>(i) * N;
+#if JMT_CPU_X86
+          if (kSimd) {
+            const float most = kSimd->max(r, N);
+            row_lse[i] = most + std::log(kSimd->exp2_sum_scaled(r, N, most, kLog2E));
+            ls0[i] = log_sigmoid(za.row(i)[0]);
+            continue;
+          }
+#endif
           float top = r[0];
           int j = 1;
 #if JMT_CPU_NEON
@@ -1575,6 +1574,9 @@ class CpuOps : public Ops {
       for (int i = 0; i < M; ++i) {
         const float* r = s + static_cast<size_t>(i) * N + c0;
         int j = 0;
+#if JMT_CPU_X86
+        if (kSimd) kSimd->max_into(r, top.data(), cn), j = cn;
+#endif
 #if JMT_CPU_NEON
         for (; j + 4 <= cn; j += 4) vst1q_f32(&top[j], vmaxq_f32(vld1q_f32(&top[j]), vld1q_f32(r + j)));
 #endif
@@ -1583,6 +1585,9 @@ class CpuOps : public Ops {
       for (int i = 0; i < M; ++i) {
         const float* r = s + static_cast<size_t>(i) * N + c0;
         int j = 0;
+#if JMT_CPU_X86
+        if (kSimd) kSimd->exp2_add_into(r, top.data(), kLog2E, sum.data(), cn), j = cn;
+#endif
 #if JMT_CPU_NEON
         for (; j + 4 <= cn; j += 4) {
           float32x4_t ev = neon_exp4(vsubq_f32(vld1q_f32(r + j), vld1q_f32(&top[j])));
@@ -1600,6 +1605,28 @@ class CpuOps : public Ops {
     // Precompute column terms: c_term[j] = ls1[j] - col_lse[j] -> score(i,j) = (sij - row_lse[i]) + (sij - col_lse[j]) + (ls0[i] + ls1[j]).
     // Keep exact original floating-point addition order for agreement!
     auto score = [&](int i, int j, float sij) { return ((sij - row_lse[i]) + (sij - col_lse[j])) + (ls0[i] + ls1[j]); };
+
+#if JMT_CPU_X86
+    if (kSimd) {
+      // 3 and 4 in one pass over s: each thread takes a range of rows, with its own best row per column; the
+      // ranges are merged in row order, so ties still go to the lower index.
+      const int parts = std::min(threads_, (M + 31) / 32), per_part = (M + parts - 1) / parts;
+      std::vector<float> part_best(static_cast<size_t>(parts) * N, -INFINITY);
+      std::vector<int> part_arg(static_cast<size_t>(parts) * N, -1);
+      tp_.parallel_chunks(parts, 1, [&](int p0, int p1) {
+        for (int p = p0; p < p1; ++p)
+          for (int i = p * per_part; i < std::min(M, (p + 1) * per_part); ++i)
+            kSimd->best_scores(s + static_cast<size_t>(i) * N, col_lse.data(), ls1.data(), row_lse[i], ls0[i], N,
+                               &(*max0)[i], &(*best0)[i], i, part_best.data() + static_cast<size_t>(p) * N,
+                               part_arg.data() + static_cast<size_t>(p) * N);
+      });
+      for (int p = 0; p < parts; ++p)
+        for (int j = 0; j < N; ++j)
+          if (part_best[static_cast<size_t>(p) * N + j] > (*max1)[j])
+            (*max1)[j] = part_best[static_cast<size_t>(p) * N + j], (*best1)[j] = part_arg[static_cast<size_t>(p) * N + j];
+      return;
+    }
+#endif
 
     // 3. Best column per row.
     tp_.parallel_for(M, [&](int r0, int r1) {
@@ -1647,6 +1674,13 @@ class CpuOps : public Ops {
         const float *p00 = x.row(y0 * x.w + x0), *p01 = x.row(y0 * x.w + x1);
         const float *p10 = x.row(y1 * x.w + x0), *p11 = x.row(y1 * x.w + x1);
         float* o = out->row(i);
+#if JMT_CPU_X86
+        if (kSimd) {
+          const float weights[4] = {w00, w01, w10, w11};
+          kSimd->blend4(p00, p01, p10, p11, weights, o, x.c);
+          continue;
+        }
+#endif
         int ch = 0;
 #if JMT_CPU_NEON
         const float32x4_t v00 = vdupq_n_f32(w00), v01 = vdupq_n_f32(w01);
@@ -1674,12 +1708,8 @@ class CpuOps : public Ops {
     mass->assign(N, 0.0f);
     if (N == 0 || P == 0) return;
 
-    std::vector<float> s_packed;
-    if (!use_blas_) {
-      const int panels = (P + kPanelN - 1) / kPanelN;
-      s_packed.resize(static_cast<size_t>(panels) * d * kPanelN);
-      pack_b_trans(search.row(0), P, d, search.stride, s_packed.data());
-    }
+    CpuPtr s_packed;
+    if (!use_blas_) s_packed = pack_rows(search);
 
     const int BQ = 32;
     [[maybe_unused]] ScopedSingleThreadBlas blas_guard;
@@ -1695,7 +1725,7 @@ class CpuOps : public Ops {
       } else
 #endif
       {
-        gemm_packed_block(bm, P, d, temperature, query.row(q0), query.stride, s_packed.data(), 0.0f, logits.data(), P);
+        gemm_packed_block(bm, P, d, temperature, query.row(q0), query.stride, s_packed->data(), 0.0f, logits.data(), P);
       }
       for (int i = 0; i < bm; ++i)
         readout_row(logits.data() + static_cast<size_t>(i) * P, h, w, scratch,
@@ -1706,8 +1736,22 @@ class CpuOps : public Ops {
  private:
   CpuPtr make(int h, int w, int c) const { return std::make_shared<CpuTensor>(pool_buf_, h, w, c); }
 
+  // x (n, c) packed as the right-hand side x^T of a product.
+  CpuPtr pack_rows(const CpuTensor& x) {
+    const int panels = (x.n() + kPanelN - 1) / kPanelN;
+    CpuPtr packed = make(panels, x.c, kPanelN);
+    tp_.parallel_for(panels, [&](int p0, int p1) {
+      pack_b_trans(x.row(p0 * kPanelN), std::min(x.n(), p1 * kPanelN) - p0 * kPanelN, x.c, x.stride,
+                   packed->data() + static_cast<size_t>(p0) * x.c * kPanelN);
+    }, 8);
+    return packed;
+  }
+
   static inline void norm_group(const float* in, float* o, int g, const float* gain, const float* bias, float eps,
                                 Act act) {
+#if JMT_CPU_X86
+    if (kSimd) return kSimd->norm(in, o, g, gain, bias, eps, simd_act(act));
+#endif
     float mean = 0.0f;
     int j = 0;
 #if JMT_CPU_NEON
@@ -1761,6 +1805,9 @@ class CpuOps : public Ops {
   }
 
   static inline void rotary_head(const float* in, float* o, const float* cp, const float* sp, int pairs) {
+#if JMT_CPU_X86
+    if (kSimd) return kSimd->rotary(in, o, cp, sp, pairs);
+#endif
     int j = 0;
 #if JMT_CPU_NEON
     for (; j + 4 <= pairs; j += 4) {
@@ -1868,7 +1915,7 @@ class CpuOps : public Ops {
 
   void gemm_simd_fused(const float* X, int n, int in_c, int x_stride, const float* W_packed, int out_c, float scale,
                        const float* bias, Act act, const float* residual, int res_stride, float* Y) {
-    const int row_chunk = std::max(kMicroM * 4, ((n + threads_ * 3 - 1) / (threads_ * 3) + kMicroM - 1) / kMicroM * kMicroM);
+    const int row_chunk = std::min(kMicroM * 8, std::max(kMicroM * 4, ((n + threads_ * 3 - 1) / (threads_ * 3) + kMicroM - 1) / kMicroM * kMicroM));
     tp_.parallel_chunks(n, row_chunk, [&](int r0, int r1) {
       const int bm = r1 - r0;
       float* y_blk = Y + static_cast<size_t>(r0) * out_c;
