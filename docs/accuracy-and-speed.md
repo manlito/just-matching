@@ -18,10 +18,11 @@ and 4 layers:
 
 | | Metal FP32 | pairs/s | Metal FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CPU | pairs/s | PyTorch MPS FP32 | pairs/s | PyTorch MPS FP16 | pairs/s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Fixed depth | 38 | 26 | 11 | 91 | 54 | 19 | 38 | 26 | 154 | 6.5 | 75 | 13 | 60 | 17 |
+| Fixed depth | 38 | 26 | 11 | 91 | 52 | 19 | 38 | 26 | 154 | 6.5 | 75 | 13 | 60 | 17 |
 | Adaptive | 16 to 27 | 37 to 63 | 5 to 9 | 111 to 200 | 24 to 42 | 24 to 42 | 18 to 30 | 33 to 56 | 61 to 106 | 9.4 to 16 | 36 to 80 | 13 to 28 | 31 to 69 | 14 to 32 |
 
-On an M5 Pro (macOS 26). On an RTX 2070 Max-Q laptop:
+On an M5 Pro (macOS 26). The adaptive WebGPU ranges were measured before its last speed-up; on the first of the three
+pairs it went from 32 to 27 ms in FP32 and from 24 to 21 ms in FP16. On an RTX 2070 Max-Q laptop:
 
 | | CUDA FP32 | pairs/s | CUDA FP16 | pairs/s | PyTorch CUDA FP32 | pairs/s | PyTorch CUDA FP16 | pairs/s |
 |---|---|---|---|---|---|---|---|---|
@@ -29,7 +30,7 @@ On an M5 Pro (macOS 26). On an RTX 2070 Max-Q laptop:
 | Adaptive | 15 to 26 | 38 to 67 | 6 to 11 | 91 to 167 | 40 to 74 | 14 to 25 | 44 to 74 | 14 to 23 |
 
 In Chrome on the M5 Pro, a pair of the demo's sample set takes 71 ms in FP32 and 49 ms in FP16 at fixed depth,
-38 and 28 ms with the adaptive defaults (medians). As in the original, stopping early on images of different
+38 and 28 ms with the adaptive defaults (medians; 33 and 22 ms on one pair since the last speed-up, 38 and 26 before it). As in the original, stopping early on images of different
 places lets through more stray matches than running all layers (39 against 18 on the pair above); they are
 outliers.
 
@@ -40,7 +41,7 @@ pair, adaptive defaults:
 
 | CPU (M5 Pro) | pairs/s | Metal FP32 | pairs/s | Metal FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CUDA FP32 | pairs/s | CUDA FP16 | pairs/s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 38 | 26 | 11 | 91 | 4 | 250 | 17 | 59 | 13 | 77 | 9 | 111 | 5 | 200 |
+| 38 | 26 | 11 | 91 | 4 | 250 | 16 | 63 | 12 | 83 | 9 | 111 | 5 | 200 |
 
 CUDA on the RTX 2070 Max-Q, the rest on the M5 Pro (WebGPU natively, through Dawn). In Chrome on the M5 Pro a pair
 of the demo's sample set takes 23 ms in FP32 and 19 ms in FP16.
@@ -126,7 +127,7 @@ On an M5 Pro (macOS 26), against the original under PyTorch (MPS) on the same GP
 
 | Size, layers | Metal FP32 | pairs/s | PyTorch FP32 | pairs/s | Metal FP16 | pairs/s | PyTorch FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CPU | pairs/s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 512, 9 | 280 | 3.6 | 376 | 2.7 | 75 | 13 | 157 | 6.4 | 367 | 2.7 | 266 | 3.8 | 1115 | 0.90 |
+| 512, 9 | 280 | 3.6 | 376 | 2.7 | 75 | 13 | 157 | 6.4 | 348 | 2.9 | 266 | 3.8 | 1115 | 0.90 |
 | 512, 5 | 159 | 6.3 | 215 | 4.7 | 44 | 23 | 92 | 11 | 211 | 4.7 | 151 | 6.6 | 626 | 1.6 |
 | 384, 9 | 120 | 8.3 | 167 | 6.0 | 34 | 29 | 82 | 12 | 156 | 6.4 | 116 | 8.6 | 485 | 2.1 |
 | 384, 5 | 69 | 14 | | | 21 | 48 | | | 91 | 11 | 67 | 15 | 283 | 3.5 |

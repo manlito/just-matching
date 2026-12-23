@@ -1408,6 +1408,30 @@ and message norms. Everything else LightGlue needs is already in `Ops`.
   smaller ones cannot be in its support.
 - **Not done:** MSVC. The wheel for Windows is built with it and gets the scalar loops.
 
+## Notes from the Metal and WebGPU pass (December 2026)
+
+M5 Pro, 2048 keypoints per image, Berlin pair, old and new builds alternated, best of all rounds, ms per pair:
+
+| | FlexGlue | LightGlue-ALIKED, fixed | adaptive | LighterGlue, adaptive |
+|---|---|---|---|---|
+| WebGPU FP32 | 366 -> 348 | 53.7 -> 52.0 | 31.7 -> 27.2 | 17.0 -> 15.9 |
+| WebGPU FP16 | 266 -> 266 | 37.9 -> 37.6 | 23.6 -> 20.5 | 13.2 -> 12.1 |
+| Metal FP32 | 281 -> 279 | 38.5 -> 37.9 | 20.7 -> 20.5 | 11.5 -> 11.2 |
+| Chrome FP32 (WebAssembly) | | | 37.6 -> 33.2 | 18.3 -> 16.7 |
+| Chrome FP16 (WebAssembly) | | | 26.1 -> 21.8 | 14.6 -> 13.2 |
+
+- **Kept:** smaller tiles for Metal FP32's matrix product; LightGlue's per-layer confidences read back together on
+  WebGPU, with fewer submissions (this is what helps in a browser); WebGPU FP32 attention that rarely rescales
+  (needs subgroup matrices, so native Dawn only). `ops_test` has cases where the largest logit keeps growing from one
+  block of keys to the next, which reach the rescale.
+- **Tried and dropped:** F16 subgroup matrices on WebGPU (slower, and outside the accuracy bound), other tiles for
+  Metal's FP16 product (2 to 6 % slower once keypoints are dropped) and for its attention, WebGPU products with
+  transposed weights (1 %, for a second copy of every weight).
+- **Metal FP16 is unchanged.** The low rate of `k_mm_32` on 1024 tokens in the profile is an artifact of timing each
+  dispatch on its own.
+- **Open:** with `JMT_METAL_MPP=0` (the path of systems before macOS 26) `ops_metal`, `ops_metal_fp16` and
+  `lightglue-aliked_metal_berlin1-berlin2` fail, as they did before this pass.
+
 ## Python package
 
 As just-ba's (its document 08 and decisions D111 to D116, D129, D152), adapted to this library.
