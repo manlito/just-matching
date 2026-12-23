@@ -1139,19 +1139,12 @@ class MetalOps : public Ops {
     auto out = std::make_shared<MetalTensor>(ctx_, h, w, out_c);
     const int n = h * w;
     const int spec = Context::make_spec(bias != nullptr, residual != nullptr, act_code(act), false);
-    if (ctx_->fp16() && n >= 512 && out_c >= 512) {
-      ctx_->run_groups2_spec("k_mm_wide", spec, (out_c + 127) / 128, (n + 31) / 32, 128,
-                             x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
-                             n, in_c, out_c, 1.0f, out->d());
-    } else if (!ctx_->fp16() && n >= 256 && out_c >= 256) {
-      ctx_->run_groups2_spec("k_mm_32", spec, (out_c + 31) / 32, (n + 31) / 32, 64,
-                             x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
-                             n, in_c, out_c, 1.0f, out->d());
-    } else {
-      ctx_->run_groups2_spec("k_mm", spec, (out_c + 63) / 64, (n + 31) / 32, 64,
-                             x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
-                             n, in_c, out_c, 1.0f, out->d());
-    }
+    // Tile (rows, cols, threads): one SIMD group in FP32; in FP16 two, or four for large products.
+    const bool wide = ctx_->fp16() && n >= 512 && out_c >= 512;
+    const int rows = ctx_->fp16() ? 32 : 16, cols = wide ? 128 : ctx_->fp16() ? 64 : 32;
+    ctx_->run_groups2_spec(wide ? "k_mm_wide" : "k_mm", spec, (out_c + cols - 1) / cols, (n + rows - 1) / rows,
+                           wide ? 128 : ctx_->fp16() ? 64 : 32, x, weights, bias ? vec(*bias) : weights,
+                           residual ? dev(residual).d() : weights, n, in_c, out_c, 1.0f, out->d());
     return out;
   }
 
@@ -1165,7 +1158,9 @@ class MetalOps : public Ops {
     if (ctx_->mpp()) {
       auto out = std::make_shared<MetalTensor>(ctx_, 1, N, P, false, true);
       const int spec = Context::make_spec(false, false, kNone, temperature != 1.0f);
-      ctx_->run_groups2_spec(ctx_->fp16() ? "k_mm_f32" : "k_mm", spec, (P + 63) / 64, (N + 31) / 32, 64,
+      const bool wide = ctx_->fp16();  // k_mm_f32: 32 x 64 outputs on two SIMD groups; k_mm in FP32: 16 x 32 on one
+      ctx_->run_groups2_spec(wide ? "k_mm_f32" : "k_mm", spec, wide ? (P + 63) / 64 : (P + 31) / 32,
+                             wide ? (N + 31) / 32 : (N + 15) / 16, wide ? 64 : 32,
                              query.d(), search.d(), search.d(), search.d(), N, d, P, temperature, out->d());
       return out;
     }

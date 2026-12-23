@@ -1,6 +1,6 @@
-// Times single operations of a GPU backend at the sizes of a pair at 512 px (4096 tokens of 512 channels).
-//   ops_bench metal|cuda|webgpu[:fp16]
-// Best of 20 runs of 5 calls each, waiting for the device at the end of each run.
+// Times single operations of a backend at the sizes of a pair at 512 px (4096 tokens of 512 channels).
+//   ops_bench cpu|metal|cuda|webgpu[:fp16]
+// Best of 20 runs of 5 calls each (cpu: 3 of 1), waiting for the device at the end of each run.
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -12,12 +12,14 @@
 using namespace jmt;
 int main(int argc, char** argv) {
   if (argc != 2) {
-    std::fprintf(stderr, "usage: ops_bench metal|cuda|webgpu[:fp16]\n");
+    std::fprintf(stderr, "usage: ops_bench cpu|metal|cuda|webgpu[:fp16]\n");
     return 2;
   }
   const std::string b = argv[1], kind = b.substr(0, b.find(':'));
   const bool fp16 = b.find(":fp16") != std::string::npos;
   std::unique_ptr<Ops> ops;
+  if (kind == "cpu") ops = make_cpu_ops(0);
+  const int runs = kind == "cpu" ? 3 : 20, calls = kind == "cpu" ? 1 : 5;
 #ifdef JMT_HAVE_METAL
   if (kind == "metal") ops = make_metal_ops(0, fp16);
 #endif
@@ -35,11 +37,11 @@ int main(int argc, char** argv) {
   auto time = [&](const char* name, double gmacs, auto f) {
     f(); ops->finish();
     double best = 1e9;
-    for (int r = 0; r < 20; ++r) {
+    for (int r = 0; r < runs; ++r) {
       auto t0 = std::chrono::steady_clock::now();
-      for (int i = 0; i < 5; ++i) f();
+      for (int i = 0; i < calls; ++i) f();
       ops->finish();
-      best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5);
+      best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / calls);
     }
     if (gmacs > 0) std::printf("%-34s %8.3f ms  %6.2f T multiply-adds/s\n", name, best, gmacs / best);
     else std::printf("%-34s %8.3f ms\n", name, best);

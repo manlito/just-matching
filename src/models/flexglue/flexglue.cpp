@@ -380,14 +380,25 @@ void FlexGlue::match_read(Pair& p, MatchResult* out) const {
       const float ex = k0x - q1x[b], ey = k0y - q1y[b];
       row_d[b] = dx * dx + dy * dy + ex * ex + ey * ey;
     }
-    float best = INFINITY;
-    int arg = -1;
-    for (int b = 0; b < n1; ++b) {
-      const float d = row_d[b];
-      if (d < best) best = d, arg = b;
-      if (d < d1[b]) d1[b] = d, best1[b] = a;
+    // Branch-free, so it vectorizes; the first b at the smallest distance is then looked up. A distance that
+    // is not a number never wins, as with a plain comparison.
+    constexpr int kLanes = 16;
+    float lane[kLanes];
+    std::fill(lane, lane + kLanes, INFINITY);
+    int b = 0;
+    for (; b + kLanes <= n1; b += kLanes)
+      for (int l = 0; l < kLanes; ++l) lane[l] = row_d[b + l] < lane[l] ? row_d[b + l] : lane[l];
+    for (; b < n1; ++b) lane[0] = row_d[b] < lane[0] ? row_d[b] : lane[0];
+    const float best = *std::min_element(lane, lane + kLanes);
+    if (best < INFINITY) best0[a] = static_cast<int>(std::find(row_d.begin(), row_d.end(), best) - row_d.begin());
+    float* const d1p = d1.data();
+    int* const best1p = best1.data();
+    const float* const row = row_d.data();
+    for (b = 0; b < n1; ++b) {
+      const bool closer = row[b] < d1p[b];
+      best1p[b] = closer ? a : best1p[b];
+      d1p[b] = closer ? row[b] : d1p[b];
     }
-    best0[a] = arg;
   }
   out->matches0.assign(n0, -1);
   out->scores0.assign(n0, 0.0f);

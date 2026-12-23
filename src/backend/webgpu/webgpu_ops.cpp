@@ -4,9 +4,10 @@
 //
 // Every tensor owns a shared storage buffer plus an optional (offset, stride) channel view so `slice` is
 // zero-copy. Dispatches are encoded into one compute pass and submitted when the host needs a value
-// (Tensor::read), writes a buffer, or calls flush: a write is queued after everything submitted before it,
-// so flushing first keeps host writes in program order, and a buffer returned to the pool can be reused at
-// once (dispatches run in order).
+// (Tensor::read), writes a buffer the pending dispatches use, or calls flush: a write is queued after
+// everything submitted before it, so flushing first keeps host writes in program order, and a buffer returned
+// to the pool can be reused at once (dispatches run in order). A read-back waits for the device, so it also
+// fetches the small tensors the host is likely to ask for next (HostCopy).
 //
 // Scalar arguments go into a ring of 256-byte uniform slots, one per dispatch, written just before the
 // submission. Each dispatch gets its own bind group: binding 0 is its slot, buffers follow in the order
@@ -38,6 +39,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 #ifndef __EMSCRIPTEN__
 #include <thread>
@@ -138,6 +140,15 @@ size_t occurrences(const std::string& s, const std::string& what) {
   return n;
 }
 
+// Host copy of a small tensor (linear layers of at most 8 channels: confidences, matchability). The first
+// read-back of anything after it was computed fetches it too, so reading several costs one round trip.
+struct HostCopy {
+  WGPUBuffer buffer = nullptr;
+  size_t bytes = 0;
+  bool ready = false;
+  std::vector<uint8_t> data;
+};
+
 // Device, queue, compiled kernels, the open command encoder and the buffer pool. Shared by the backend and
 // every tensor it created, so a tensor can submit pending work before it is read.
 class Context {
@@ -207,6 +218,7 @@ class Context {
     end_pass();
     if (slots_) wgpuQueueWriteBuffer(queue_, ring_buf_, 0, ring_.data(), kSlotBytes * slots_);
     slots_ = 0;
+    encoded_.clear();
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(encoder_, nullptr);
     wgpuCommandEncoderRelease(encoder_);
     encoder_ = nullptr;
@@ -225,10 +237,11 @@ class Context {
     check_errors();
   }
 
-  // Host data into a buffer, after everything encoded so far.
+  // Host data into a buffer, after everything encoded so far that uses it. A queue write runs before the
+  // commands still being encoded, so those are submitted first when they bind the buffer.
   void write(WGPUBuffer b, const void* data, size_t bytes) {
     if (bytes == 0) return;
-    flush();
+    if (encoded_.count(b)) flush();
     if (bytes % 4 == 0) {
       wgpuQueueWriteBuffer(queue_, b, 0, data, bytes);
     } else {
@@ -238,10 +251,22 @@ class Context {
     }
   }
 
-  // Submits everything, copies `bytes` of the buffer to dst and waits.
+  // Fetches `copy` along with the next read-back, for as long as its tensor lives.
+  void watch(const std::shared_ptr<HostCopy>& copy) { watched_.push_back(copy); }
+
+  // Submits everything, copies `bytes` of the buffer to dst and waits. Fetches the watched tensors too.
   void read(WGPUBuffer buffer, void* dst, size_t bytes) {
     if (bytes == 0) return;
-    const uint64_t total = (bytes + 3) / 4 * 4;
+    const uint64_t main = (bytes + 3) / 4 * 4;
+    uint64_t total = main;
+    std::vector<std::shared_ptr<HostCopy>> extra;
+    for (const auto& w : watched_) {
+      auto copy = w.lock();
+      if (!copy || copy->buffer == buffer) continue;
+      total += (copy->bytes + 3) / 4 * 4;
+      extra.push_back(std::move(copy));
+    }
+    watched_.clear();
     if (staging_size_ < total) {
       if (staging_) wgpuBufferRelease(staging_);
       staging_size_ = std::max<uint64_t>(total, 1 << 16);
@@ -252,7 +277,13 @@ class Context {
     }
     begin_encoder();
     end_pass();
-    wgpuCommandEncoderCopyBufferToBuffer(encoder_, buffer, 0, staging_, 0, total);
+    wgpuCommandEncoderCopyBufferToBuffer(encoder_, buffer, 0, staging_, 0, main);
+    uint64_t at = main;
+    for (const auto& copy : extra) {
+      const uint64_t size = (copy->bytes + 3) / 4 * 4;
+      wgpuCommandEncoderCopyBufferToBuffer(encoder_, copy->buffer, 0, staging_, at, size);
+      at += size;
+    }
     flush();
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_WaitAnyOnly;
@@ -266,15 +297,22 @@ class Context {
     cb.userdata2 = &msg;
     wait(wgpuBufferMapAsync(staging_, WGPUMapMode_Read, 0, total, cb));
     if (status == WGPUMapAsyncStatus_Success) {
-      std::memcpy(dst, wgpuBufferGetConstMappedRange(staging_, 0, total), bytes);
+      const uint8_t* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(staging_, 0, total));
+      std::memcpy(dst, mapped, bytes);
+      mapped += main;
+      for (const auto& copy : extra) {
+        copy->data.assign(mapped, mapped + copy->bytes);
+        copy->ready = true;
+        mapped += (copy->bytes + 3) / 4 * 4;
+      }
       wgpuBufferUnmap(staging_);  // before anything can throw
     }
     check_errors();
     if (status != WGPUMapAsyncStatus_Success) fail("read-back failed: " + msg);
   }
 
-  // Pool of storage buffers, reused by size. GPU work runs in submission order and host writes flush
-  // first, so a released buffer can be handed out again at once.
+  // Pool of storage buffers, reused by size. GPU work runs in submission order and a host write flushes
+  // first when the buffer is in use, so a released buffer can be handed out again at once.
   WGPUBuffer alloc(uint64_t bytes) {
     bytes = pool_size(bytes);
     auto it = free_.find(bytes);
@@ -379,6 +417,7 @@ class Context {
       entries[i + 1].binding = static_cast<uint32_t>(i + 1);
       entries[i + 1].buffer = views[i].buffer;
       entries[i + 1].size = views[i].size;
+      encoded_.insert(views[i].buffer);
     }
     WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bd.layout = k.layout;
@@ -747,6 +786,8 @@ class Context {
   WGPUBuffer ring_buf_ = nullptr;
   std::vector<uint32_t> ring_;
   uint32_t slots_ = 0;
+  std::unordered_set<WGPUBuffer> encoded_;  // bound by the commands not submitted yet
+  std::vector<std::weak_ptr<HostCopy>> watched_;
   WGPUBuffer staging_ = nullptr;
   uint64_t staging_size_ = 0;
   std::vector<Scope> scopes_;
@@ -779,6 +820,7 @@ struct GpuTensor : Tensor {
   std::shared_ptr<Buffer> buf;
   int offset = 0;
   int stride = 0;
+  std::shared_ptr<HostCopy> host;  // set for the small tensors read back in groups
 
   GpuTensor(const ContextPtr& ctx_, int h_, int w_, int c_, bool f32 = false)
       : ctx(ctx_),
@@ -795,9 +837,27 @@ struct GpuTensor : Tensor {
 
   bool is_contiguous() const { return offset == 0 && stride == c; }
 
+  // Reads this tensor back together with the next one that is read. Call once it is computed.
+  void prefetch() {
+    if (size() == 0) return;
+    host = std::make_shared<HostCopy>();
+    host->buffer = buf->view().buffer;
+    host->bytes = size() * (half ? sizeof(uint16_t) : sizeof(float));
+    ctx->watch(host);
+  }
+
   void read(float* dst) const override {
     const int tokens = n();
     if (tokens == 0 || c == 0) return;
+    if (host && host->ready) {
+      if (half) {
+        const uint16_t* v = reinterpret_cast<const uint16_t*>(host->data.data());
+        for (size_t i = 0; i < size(); ++i) dst[i] = half_to_float(v[i]);
+      } else {
+        std::memcpy(dst, host->data.data(), host->bytes);
+      }
+      return;
+    }
     if (is_contiguous()) {
       const size_t count = size();
       if (half) {
@@ -900,6 +960,7 @@ class WebGpuOps : public Ops {
         View w = stored(weight);
         ctx_->run_groups("k_matvec_sg_ep" + std::to_string(ep), (static_cast<long long>(n) * out_c + 3) / 4, x.d(), w,
                          bias ? vec(*bias) : w, rc ? dev(rc).d() : w, out->d(), n, in_c, out_c, 1.0f);
+        out->prefetch();
         return out;
       }
       if (ctx_->fp16() && in_c % 8 == 0 && out_c % 8 == 0) {
@@ -927,7 +988,9 @@ class WebGpuOps : public Ops {
         return out;
       }
     }
-    return mm_direct(x.d(), x.h, x.w, in_c, stored(weight), bias, out_c, act, rc, 1.0f, false);
+    TensorPtr out = mm_direct(x.d(), x.h, x.w, in_c, stored(weight), bias, out_c, act, rc, 1.0f, false);
+    if (out_c <= 8) static_cast<GpuTensor&>(*out).prefetch();
+    return out;
   }
 
   TensorPtr conv(const TensorPtr& xp, const Param& weight, const Param& bias, int k, int stride, int pad) override {
@@ -1169,7 +1232,7 @@ class WebGpuOps : public Ops {
                          k.offset / 8, k.stride / 8, v.offset / 8, v.stride / 8);
         return out;
       }
-      if (!ctx_->fp16() && ctx_->sgm_f32() && P >= 16 && S >= 64) {
+      if (!ctx_->fp16() && ctx_->sgm_f32() && P >= 16 && S >= 32) {
         const long long groups = static_cast<long long>(heads) * ((P + 15) / 16);
         ctx_->run_groups("k_attn_sgm_f32", groups, q0.d(), k0.d(), v0.d(), out->d(), P, S, heads, q0.offset, q0.stride,
                          k0.offset, k0.stride, v0.offset, v0.stride);
@@ -1234,8 +1297,13 @@ class WebGpuOps : public Ops {
       if (r < 0 || r >= x.n()) fail("gather_rows: index out of range");
     auto out = std::make_shared<GpuTensor>(ctx_, 1, count, x.c);
     if (count == 0) return out;
-    Buffer idx(ctx_, rows.size() * sizeof(int));
-    idx.write(rows.data(), rows.size() * sizeof(int));
+    // The descriptors and both position tables are gathered with the same rows: upload those once.
+    if (!gather_idx_ || rows != gather_rows_) {
+      gather_idx_ = std::make_unique<Buffer>(ctx_, rows.size() * sizeof(int));
+      gather_idx_->write(rows.data(), rows.size() * sizeof(int));
+      gather_rows_ = rows;
+    }
+    const Buffer& idx = *gather_idx_;
     if (x.c % 4 == 0) {
       ctx_->run("k_gather_rows_vec4", static_cast<long long>(count) * (x.c / 4), x.d(), idx.view(), out->d(), x.c / 4, count);
     } else {
@@ -1480,6 +1548,8 @@ class WebGpuOps : public Ops {
   }
 
   ContextPtr ctx_;
+  std::vector<int> gather_rows_;  // the rows in gather_idx_
+  std::unique_ptr<Buffer> gather_idx_;
   [[maybe_unused]] int threads_ = 1;  // host read-out workers (one in the browser)
   int mm_rows_ = 4, mm_cols_ = 4;     // per thread of direct fallback products; JMT_WEBGPU_MM=r{R}c{C} for tuning
   bool mm_override_ = false;

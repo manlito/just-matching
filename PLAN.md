@@ -1381,6 +1381,57 @@ and message norms. Everything else LightGlue needs is already in `Ops`.
   LighterGlue misses one matchability bound (5.4e-4 against 5.2e-4 on the LaMAR pair), and `ops_metal` fails
   in the linear product ("input channels must be a multiple of 4"), code M10 does not touch.
 
+## Notes from the x86 CPU pass (December 2026)
+
+- **Where the time went.** On x86-64 only the matrix product was vectorized (AVX2); the softmax, GELU, norms and
+  the depthwise convolution had NEON forms and scalar ones. LighterGlue with 4096 keypoints spent 87 % of its time
+  in attention, and most of that in `std::exp` (profile: `JMT_CPU_PROFILE=1`).
+- **Kernels** (`src/backend/cpu/simd_kernels.inl`) are written once against a small vector type and compiled per
+  instruction set (`simd_avx2.cpp`, `simd_avx512.cpp`, each with its own flags); `simd_kernels()` picks one table
+  when the library loads. The matrix product is 6 x 16 on AVX2 and 14 x 32 on AVX-512. `.inl` includes no standard
+  header with inline functions, or the linker could keep an AVX-512 copy of one for every processor.
+- **Per operation**, 4 cores of a Xeon at 2.1 GHz (`ops_bench cpu`), before and after with AVX-512: attention
+  4096 x 4096 x 8 heads 313 -> 71 ms, 512 -> 1536 on 4096 tokens 28 -> 14 ms, `dwconv7` 32 x 32 x 512 3.0 -> 0.54
+  ms, layer norm 4096 x 512 1.0 -> 0.33 ms. The product runs at about 80 % of what the microkernel does alone, so
+  what is left is in the number of operations. Per pair: docs/accuracy-and-speed.md. FlexGlue was not timed end to
+  end on x86.
+- **Denormals.** A peaked softmax gives weights down to 2^-126, and their products with the values are denormal:
+  AVX2 attention took 37 ms instead of 25 with 4096 XFeat keypoints. Weights below 2^-64 are now 0; the sums they go into have a term of 1.
+- **Agreement.** The same matches as before on 8 runs (LightGlue-ALIKED and LighterGlue, two pairs, adaptive and
+  fixed), at every level. Against a float64 run at fixed depth the matchabilities are as close as before: rms
+  1.4e-5 to 1.7e-5 for LighterGlue (before: 1.6e-5 to 1.8e-5), 2.9e-6 to 3.8e-6 for LightGlue-ALIKED (3.3e-6 to
+  4.6e-6). `tests/simd_test.cpp` checks every kernel against double precision at every length up to 100.
+- **Threads** on x86-64 spin for about 50 us before they sleep, so consecutive small operations do not wake them each
+  time. Not on Apple silicon: there it made LightGlue 3 to 11 % slower.
+- **On the host, for every backend:** FlexGlue's mutual nearest neighbours are branch-free, and the host read-out
+  sorts only logits within 2 of the largest: the 1.5-entmax threshold is never below -1 in (logit - top) / 2, so
+  smaller ones cannot be in its support.
+- **Not done:** MSVC. The wheel for Windows is built with it and gets the scalar loops.
+
+## Notes from the Metal and WebGPU pass (December 2026)
+
+M5 Pro, 2048 keypoints per image, Berlin pair, old and new builds alternated, best of all rounds, ms per pair:
+
+| | FlexGlue | LightGlue-ALIKED, fixed | adaptive | LighterGlue, adaptive |
+|---|---|---|---|---|
+| WebGPU FP32 | 366 -> 348 | 53.7 -> 52.0 | 31.7 -> 27.2 | 17.0 -> 15.9 |
+| WebGPU FP16 | 266 -> 266 | 37.9 -> 37.6 | 23.6 -> 20.5 | 13.2 -> 12.1 |
+| Metal FP32 | 281 -> 279 | 38.5 -> 37.9 | 20.7 -> 20.5 | 11.5 -> 11.2 |
+| Chrome FP32 (WebAssembly) | | | 37.6 -> 33.2 | 18.3 -> 16.7 |
+| Chrome FP16 (WebAssembly) | | | 26.1 -> 21.8 | 14.6 -> 13.2 |
+
+- **Kept:** smaller tiles for Metal FP32's matrix product; LightGlue's per-layer confidences read back together on
+  WebGPU, with fewer submissions (this is what helps in a browser); WebGPU FP32 attention that rarely rescales
+  (needs subgroup matrices, so native Dawn only). `ops_test` has cases where the largest logit keeps growing from one
+  block of keys to the next, which reach the rescale.
+- **Tried and dropped:** F16 subgroup matrices on WebGPU (slower, and outside the accuracy bound), other tiles for
+  Metal's FP16 product (2 to 6 % slower once keypoints are dropped) and for its attention, WebGPU products with
+  transposed weights (1 %, for a second copy of every weight).
+- **Metal FP16 is unchanged.** The low rate of `k_mm_32` on 1024 tokens in the profile is an artifact of timing each
+  dispatch on its own.
+- **Open:** with `JMT_METAL_MPP=0` (the path of systems before macOS 26) `ops_metal`, `ops_metal_fp16` and
+  `lightglue-aliked_metal_berlin1-berlin2` fail, as they did before this pass.
+
 ## Python package
 
 As just-ba's (its document 08 and decisions D111 to D116, D129, D152), adapted to this library.

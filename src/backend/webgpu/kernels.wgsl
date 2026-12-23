@@ -1967,8 +1967,12 @@ fn group(g: u32, li: u32, sg: u32, lane: u32) {
 }
 
 //@kernel k_attn_sgm_f32
-// Hardware subgroup_matrix FP32 Flash Attention (D = 64, P >= 16, S >= 64), zero V transpose, supports strided q/k/v.
-// 1 SG (32 threads) per WG computes 16 queries x 64 head dim, walking 64 keys per tile.
+// Hardware subgroup_matrix FP32 Flash Attention (D = 64, P >= 16, S >= 32), zero V transpose, supports strided q/k/v.
+// 1 SG (32 threads) per WG computes 16 queries x 64 head dim, walking 32 keys per tile.
+// The queries stay in registers, transposed, for the whole walk: logits are computed as K Q^T (untransposed loads of
+// the keys) and stored transposed. Then each thread owns half a row of the tile: thread t has row t % 16.
+// Weights are exp(logit - top), where top is the row's largest logit in the first tile. It only moves up when a later
+// logit exceeds it by more than 40: floats hold exp(40) as precisely as 1, and rescaling the outputs is slow.
 // Scalars: P, S, heads, q_off, q_stride, k_off, k_stride, v_off, v_stride. Groups: heads * ceil(P / 16).
 //@sgm
 //@group_sg 32
@@ -1976,239 +1980,299 @@ fn group(g: u32, li: u32, sg: u32, lane: u32) {
 @group(0) @binding(2) var<storage, read> k: array<f32>;
 @group(0) @binding(3) var<storage, read> v: array<f32>;
 @group(0) @binding(4) var<storage, read_write> out: array<f32>;
-var<workgroup> sm_p: array<f32, 16 * 64>;
-var<workgroup> sm_o: array<f32, 8 * 32>;
-var<workgroup> rtop: array<f32, 16>;
-var<workgroup> rsum: array<f32, 16>;
-var<workgroup> rsh: array<f32, 16>;
+var<workgroup> sm_p: array<f32, 16 * 64>;  // logits, weights, then outputs
+var<workgroup> sm_o: array<f32, 16 * 64>;  // accumulated outputs while they are rescaled
 var<workgroup> wg_grew: u32;
-
-fn rescale4(a: subgroup_matrix_result<f32, 8, 8>, b: subgroup_matrix_result<f32, 8, 8>,
-            c: subgroup_matrix_result<f32, 8, 8>, d: subgroup_matrix_result<f32, 8, 8>,
-            rbase: u32, lane: u32) {
-  subgroupMatrixStore(&sm_o, 0u, a, false, 32u);
-  subgroupMatrixStore(&sm_o, 8u, b, false, 32u);
-  subgroupMatrixStore(&sm_o, 16u, c, false, 32u);
-  subgroupMatrixStore(&sm_o, 24u, d, false, 32u);
-  workgroupBarrier();
-  for (var r = 0u; r < 8u; r++) { sm_o[r * 32u + lane] *= rsh[rbase + r]; }
-  workgroupBarrier();
-}
-
 fn group(g: u32, li: u32, sg: u32, lane: u32) {
-  let Pq = pu(0u);
-  let S = pu(1u);
-  let heads = pu(2u);
-  let q_off = pu(3u); let q_str = pu(4u);
-  let k_off = pu(5u); let k_str = pu(6u);
-  let v_off = pu(7u); let v_str = pu(8u);
+  let Pq = pu(0u); let S = pu(1u); let heads = pu(2u);
+  let q_off = pu(3u); let q_str = pu(4u); let k_off = pu(5u); let k_str = pu(6u); let v_off = pu(7u); let v_str = pu(8u);
   let C = heads * 64u;
-  let pblocks = (Pq + 15u) >> 4u;
+  let pblocks = (Pq + 15u) / 16u;
   if (g >= heads * pblocks) { return; }
-  let hd = g / pblocks;
-  let pb = g % pblocks;
-  let r_orig = pb * 16u;
-  let r_load = min(r_orig, Pq - 16u);
-  let qh = q_off + hd * 64u;
-  let kh = k_off + hd * 64u;
-  let vh = v_off + hd * 64u;
-
-  var o00 = subgroup_matrix_result<f32, 8, 8>(); var o01 = subgroup_matrix_result<f32, 8, 8>();
-  var o02 = subgroup_matrix_result<f32, 8, 8>(); var o03 = subgroup_matrix_result<f32, 8, 8>();
-  var o04 = subgroup_matrix_result<f32, 8, 8>(); var o05 = subgroup_matrix_result<f32, 8, 8>();
-  var o06 = subgroup_matrix_result<f32, 8, 8>(); var o07 = subgroup_matrix_result<f32, 8, 8>();
-  var o10 = subgroup_matrix_result<f32, 8, 8>(); var o11 = subgroup_matrix_result<f32, 8, 8>();
-  var o12 = subgroup_matrix_result<f32, 8, 8>(); var o13 = subgroup_matrix_result<f32, 8, 8>();
-  var o14 = subgroup_matrix_result<f32, 8, 8>(); var o15 = subgroup_matrix_result<f32, 8, 8>();
-  var o16 = subgroup_matrix_result<f32, 8, 8>(); var o17 = subgroup_matrix_result<f32, 8, 8>();
-
-  if (lane < 16u) { rtop[lane] = kLowest; rsum[lane] = 0.0; }
-  workgroupBarrier();
-  let sc = 0.125;
-
-  for (var s0 = 0u; s0 < S; s0 += 64u) {
-    let s_load = min(s0, S - 64u);
-    // Keys 0..31
+  let hd = g / pblocks; let r_orig = (g % pblocks) * 16u; let r_load = min(r_orig, Pq - 16u);
+  let qh = q_off + hd * 64u; let kh = k_off + hd * 64u; let vh = v_off + hd * 64u;
+  let row = lane % 16u; let part = lane / 16u; let rp = row * 64u;
+  var top = kLowest; var sum = 0.0;
+  var o00 = subgroup_matrix_result<f32, 8, 8>();
+  var o01 = subgroup_matrix_result<f32, 8, 8>();
+  var o02 = subgroup_matrix_result<f32, 8, 8>();
+  var o03 = subgroup_matrix_result<f32, 8, 8>();
+  var o04 = subgroup_matrix_result<f32, 8, 8>();
+  var o05 = subgroup_matrix_result<f32, 8, 8>();
+  var o06 = subgroup_matrix_result<f32, 8, 8>();
+  var o07 = subgroup_matrix_result<f32, 8, 8>();
+  var o10 = subgroup_matrix_result<f32, 8, 8>();
+  var o11 = subgroup_matrix_result<f32, 8, 8>();
+  var o12 = subgroup_matrix_result<f32, 8, 8>();
+  var o13 = subgroup_matrix_result<f32, 8, 8>();
+  var o14 = subgroup_matrix_result<f32, 8, 8>();
+  var o15 = subgroup_matrix_result<f32, 8, 8>();
+  var o16 = subgroup_matrix_result<f32, 8, 8>();
+  var o17 = subgroup_matrix_result<f32, 8, 8>();
+  let q0_0 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + 0u, true, q_str);
+  let q0_1 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + 8u, true, q_str);
+  let q0_2 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + 16u, true, q_str);
+  let q0_3 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + 24u, true, q_str);
+  let q0_4 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + 32u, true, q_str);
+  let q0_5 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + 40u, true, q_str);
+  let q0_6 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + 48u, true, q_str);
+  let q0_7 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + 56u, true, q_str);
+  let q1_0 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + 0u, true, q_str);
+  let q1_1 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + 8u, true, q_str);
+  let q1_2 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + 16u, true, q_str);
+  let q1_3 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + 24u, true, q_str);
+  let q1_4 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + 32u, true, q_str);
+  let q1_5 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + 40u, true, q_str);
+  let q1_6 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + 48u, true, q_str);
+  let q1_7 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + 56u, true, q_str);
+  for (var s0 = 0u; s0 < S; s0 += 32u) {
+    let sl = min(s0, S - 32u);
+    let skip = s0 - sl;
     {
-      var l00 = subgroup_matrix_result<f32, 8, 8>(); var l01 = subgroup_matrix_result<f32, 8, 8>();
-      var l02 = subgroup_matrix_result<f32, 8, 8>(); var l03 = subgroup_matrix_result<f32, 8, 8>();
-      var l10 = subgroup_matrix_result<f32, 8, 8>(); var l11 = subgroup_matrix_result<f32, 8, 8>();
-      var l12 = subgroup_matrix_result<f32, 8, 8>(); var l13 = subgroup_matrix_result<f32, 8, 8>();
-      for (var d = 0u; d < 64u; d += 16u) {
-        let qa0 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + d, false, q_str);
-        let qa1 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + d, false, q_str);
-        let kb0 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 0u) * k_str + kh + d, true, k_str);
-        let kb1 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 8u) * k_str + kh + d, true, k_str);
-        let kb2 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 16u) * k_str + kh + d, true, k_str);
-        let kb3 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 24u) * k_str + kh + d, true, k_str);
-        l00 = subgroupMatrixMultiplyAccumulate(qa0, kb0, l00); l01 = subgroupMatrixMultiplyAccumulate(qa0, kb1, l01);
-        l02 = subgroupMatrixMultiplyAccumulate(qa0, kb2, l02); l03 = subgroupMatrixMultiplyAccumulate(qa0, kb3, l03);
-        l10 = subgroupMatrixMultiplyAccumulate(qa1, kb0, l10); l11 = subgroupMatrixMultiplyAccumulate(qa1, kb1, l11);
-        l12 = subgroupMatrixMultiplyAccumulate(qa1, kb2, l12); l13 = subgroupMatrixMultiplyAccumulate(qa1, kb3, l13);
-
-        let d2 = d + 8u;
-        let qa0b = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + d2, false, q_str);
-        let qa1b = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + d2, false, q_str);
-        let kb0b = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 0u) * k_str + kh + d2, true, k_str);
-        let kb1b = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 8u) * k_str + kh + d2, true, k_str);
-        let kb2b = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 16u) * k_str + kh + d2, true, k_str);
-        let kb3b = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 24u) * k_str + kh + d2, true, k_str);
-        l00 = subgroupMatrixMultiplyAccumulate(qa0b, kb0b, l00); l01 = subgroupMatrixMultiplyAccumulate(qa0b, kb1b, l01);
-        l02 = subgroupMatrixMultiplyAccumulate(qa0b, kb2b, l02); l03 = subgroupMatrixMultiplyAccumulate(qa0b, kb3b, l03);
-        l10 = subgroupMatrixMultiplyAccumulate(qa1b, kb0b, l10); l11 = subgroupMatrixMultiplyAccumulate(qa1b, kb1b, l11);
-        l12 = subgroupMatrixMultiplyAccumulate(qa1b, kb2b, l12); l13 = subgroupMatrixMultiplyAccumulate(qa1b, kb3b, l13);
-      }
-      subgroupMatrixStore(&sm_p, 0u * 64u + 0u, l00, false, 64u);
-      subgroupMatrixStore(&sm_p, 0u * 64u + 8u, l01, false, 64u);
-      subgroupMatrixStore(&sm_p, 0u * 64u + 16u, l02, false, 64u);
-      subgroupMatrixStore(&sm_p, 0u * 64u + 24u, l03, false, 64u);
-      subgroupMatrixStore(&sm_p, 8u * 64u + 0u, l10, false, 64u);
-      subgroupMatrixStore(&sm_p, 8u * 64u + 8u, l11, false, 64u);
-      subgroupMatrixStore(&sm_p, 8u * 64u + 16u, l12, false, 64u);
-      subgroupMatrixStore(&sm_p, 8u * 64u + 24u, l13, false, 64u);
-    }
-    // Keys 32..63
-    {
-      var l00 = subgroup_matrix_result<f32, 8, 8>(); var l01 = subgroup_matrix_result<f32, 8, 8>();
-      var l02 = subgroup_matrix_result<f32, 8, 8>(); var l03 = subgroup_matrix_result<f32, 8, 8>();
-      var l10 = subgroup_matrix_result<f32, 8, 8>(); var l11 = subgroup_matrix_result<f32, 8, 8>();
-      var l12 = subgroup_matrix_result<f32, 8, 8>(); var l13 = subgroup_matrix_result<f32, 8, 8>();
-      for (var d = 0u; d < 64u; d += 16u) {
-        let qa0 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + d, false, q_str);
-        let qa1 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + d, false, q_str);
-        let kb0 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 32u) * k_str + kh + d, true, k_str);
-        let kb1 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 40u) * k_str + kh + d, true, k_str);
-        let kb2 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 48u) * k_str + kh + d, true, k_str);
-        let kb3 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 56u) * k_str + kh + d, true, k_str);
-        l00 = subgroupMatrixMultiplyAccumulate(qa0, kb0, l00); l01 = subgroupMatrixMultiplyAccumulate(qa0, kb1, l01);
-        l02 = subgroupMatrixMultiplyAccumulate(qa0, kb2, l02); l03 = subgroupMatrixMultiplyAccumulate(qa0, kb3, l03);
-        l10 = subgroupMatrixMultiplyAccumulate(qa1, kb0, l10); l11 = subgroupMatrixMultiplyAccumulate(qa1, kb1, l11);
-        l12 = subgroupMatrixMultiplyAccumulate(qa1, kb2, l12); l13 = subgroupMatrixMultiplyAccumulate(qa1, kb3, l13);
-
-        let d2 = d + 8u;
-        let qa0b = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&q, (r_load + 0u) * q_str + qh + d2, false, q_str);
-        let qa1b = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&q, (r_load + 8u) * q_str + qh + d2, false, q_str);
-        let kb0b = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 32u) * k_str + kh + d2, true, k_str);
-        let kb1b = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 40u) * k_str + kh + d2, true, k_str);
-        let kb2b = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 48u) * k_str + kh + d2, true, k_str);
-        let kb3b = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&k, (s_load + 56u) * k_str + kh + d2, true, k_str);
-        l00 = subgroupMatrixMultiplyAccumulate(qa0b, kb0b, l00); l01 = subgroupMatrixMultiplyAccumulate(qa0b, kb1b, l01);
-        l02 = subgroupMatrixMultiplyAccumulate(qa0b, kb2b, l02); l03 = subgroupMatrixMultiplyAccumulate(qa0b, kb3b, l03);
-        l10 = subgroupMatrixMultiplyAccumulate(qa1b, kb0b, l10); l11 = subgroupMatrixMultiplyAccumulate(qa1b, kb1b, l11);
-        l12 = subgroupMatrixMultiplyAccumulate(qa1b, kb2b, l12); l13 = subgroupMatrixMultiplyAccumulate(qa1b, kb3b, l13);
-      }
-      subgroupMatrixStore(&sm_p, 0u * 64u + 32u, l00, false, 64u);
-      subgroupMatrixStore(&sm_p, 0u * 64u + 40u, l01, false, 64u);
-      subgroupMatrixStore(&sm_p, 0u * 64u + 48u, l02, false, 64u);
-      subgroupMatrixStore(&sm_p, 0u * 64u + 56u, l03, false, 64u);
-      subgroupMatrixStore(&sm_p, 8u * 64u + 32u, l10, false, 64u);
-      subgroupMatrixStore(&sm_p, 8u * 64u + 40u, l11, false, 64u);
-      subgroupMatrixStore(&sm_p, 8u * 64u + 48u, l12, false, 64u);
-      subgroupMatrixStore(&sm_p, 8u * 64u + 56u, l13, false, 64u);
+      var l00 = subgroup_matrix_result<f32, 8, 8>();
+      var l01 = subgroup_matrix_result<f32, 8, 8>();
+      var l02 = subgroup_matrix_result<f32, 8, 8>();
+      var l03 = subgroup_matrix_result<f32, 8, 8>();
+      var l10 = subgroup_matrix_result<f32, 8, 8>();
+      var l11 = subgroup_matrix_result<f32, 8, 8>();
+      var l12 = subgroup_matrix_result<f32, 8, 8>();
+      var l13 = subgroup_matrix_result<f32, 8, 8>();
+      let b0_0 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 0u) * k_str + kh + 0u, false, k_str);
+      let b1_0 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 8u) * k_str + kh + 0u, false, k_str);
+      let b2_0 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 16u) * k_str + kh + 0u, false, k_str);
+      let b3_0 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 24u) * k_str + kh + 0u, false, k_str);
+      l00 = subgroupMatrixMultiplyAccumulate(b0_0, q0_0, l00);
+      l01 = subgroupMatrixMultiplyAccumulate(b1_0, q0_0, l01);
+      l02 = subgroupMatrixMultiplyAccumulate(b2_0, q0_0, l02);
+      l03 = subgroupMatrixMultiplyAccumulate(b3_0, q0_0, l03);
+      l10 = subgroupMatrixMultiplyAccumulate(b0_0, q1_0, l10);
+      l11 = subgroupMatrixMultiplyAccumulate(b1_0, q1_0, l11);
+      l12 = subgroupMatrixMultiplyAccumulate(b2_0, q1_0, l12);
+      l13 = subgroupMatrixMultiplyAccumulate(b3_0, q1_0, l13);
+      let b0_1 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 0u) * k_str + kh + 8u, false, k_str);
+      let b1_1 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 8u) * k_str + kh + 8u, false, k_str);
+      let b2_1 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 16u) * k_str + kh + 8u, false, k_str);
+      let b3_1 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 24u) * k_str + kh + 8u, false, k_str);
+      l00 = subgroupMatrixMultiplyAccumulate(b0_1, q0_1, l00);
+      l01 = subgroupMatrixMultiplyAccumulate(b1_1, q0_1, l01);
+      l02 = subgroupMatrixMultiplyAccumulate(b2_1, q0_1, l02);
+      l03 = subgroupMatrixMultiplyAccumulate(b3_1, q0_1, l03);
+      l10 = subgroupMatrixMultiplyAccumulate(b0_1, q1_1, l10);
+      l11 = subgroupMatrixMultiplyAccumulate(b1_1, q1_1, l11);
+      l12 = subgroupMatrixMultiplyAccumulate(b2_1, q1_1, l12);
+      l13 = subgroupMatrixMultiplyAccumulate(b3_1, q1_1, l13);
+      let b0_2 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 0u) * k_str + kh + 16u, false, k_str);
+      let b1_2 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 8u) * k_str + kh + 16u, false, k_str);
+      let b2_2 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 16u) * k_str + kh + 16u, false, k_str);
+      let b3_2 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 24u) * k_str + kh + 16u, false, k_str);
+      l00 = subgroupMatrixMultiplyAccumulate(b0_2, q0_2, l00);
+      l01 = subgroupMatrixMultiplyAccumulate(b1_2, q0_2, l01);
+      l02 = subgroupMatrixMultiplyAccumulate(b2_2, q0_2, l02);
+      l03 = subgroupMatrixMultiplyAccumulate(b3_2, q0_2, l03);
+      l10 = subgroupMatrixMultiplyAccumulate(b0_2, q1_2, l10);
+      l11 = subgroupMatrixMultiplyAccumulate(b1_2, q1_2, l11);
+      l12 = subgroupMatrixMultiplyAccumulate(b2_2, q1_2, l12);
+      l13 = subgroupMatrixMultiplyAccumulate(b3_2, q1_2, l13);
+      let b0_3 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 0u) * k_str + kh + 24u, false, k_str);
+      let b1_3 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 8u) * k_str + kh + 24u, false, k_str);
+      let b2_3 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 16u) * k_str + kh + 24u, false, k_str);
+      let b3_3 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 24u) * k_str + kh + 24u, false, k_str);
+      l00 = subgroupMatrixMultiplyAccumulate(b0_3, q0_3, l00);
+      l01 = subgroupMatrixMultiplyAccumulate(b1_3, q0_3, l01);
+      l02 = subgroupMatrixMultiplyAccumulate(b2_3, q0_3, l02);
+      l03 = subgroupMatrixMultiplyAccumulate(b3_3, q0_3, l03);
+      l10 = subgroupMatrixMultiplyAccumulate(b0_3, q1_3, l10);
+      l11 = subgroupMatrixMultiplyAccumulate(b1_3, q1_3, l11);
+      l12 = subgroupMatrixMultiplyAccumulate(b2_3, q1_3, l12);
+      l13 = subgroupMatrixMultiplyAccumulate(b3_3, q1_3, l13);
+      let b0_4 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 0u) * k_str + kh + 32u, false, k_str);
+      let b1_4 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 8u) * k_str + kh + 32u, false, k_str);
+      let b2_4 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 16u) * k_str + kh + 32u, false, k_str);
+      let b3_4 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 24u) * k_str + kh + 32u, false, k_str);
+      l00 = subgroupMatrixMultiplyAccumulate(b0_4, q0_4, l00);
+      l01 = subgroupMatrixMultiplyAccumulate(b1_4, q0_4, l01);
+      l02 = subgroupMatrixMultiplyAccumulate(b2_4, q0_4, l02);
+      l03 = subgroupMatrixMultiplyAccumulate(b3_4, q0_4, l03);
+      l10 = subgroupMatrixMultiplyAccumulate(b0_4, q1_4, l10);
+      l11 = subgroupMatrixMultiplyAccumulate(b1_4, q1_4, l11);
+      l12 = subgroupMatrixMultiplyAccumulate(b2_4, q1_4, l12);
+      l13 = subgroupMatrixMultiplyAccumulate(b3_4, q1_4, l13);
+      let b0_5 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 0u) * k_str + kh + 40u, false, k_str);
+      let b1_5 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 8u) * k_str + kh + 40u, false, k_str);
+      let b2_5 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 16u) * k_str + kh + 40u, false, k_str);
+      let b3_5 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 24u) * k_str + kh + 40u, false, k_str);
+      l00 = subgroupMatrixMultiplyAccumulate(b0_5, q0_5, l00);
+      l01 = subgroupMatrixMultiplyAccumulate(b1_5, q0_5, l01);
+      l02 = subgroupMatrixMultiplyAccumulate(b2_5, q0_5, l02);
+      l03 = subgroupMatrixMultiplyAccumulate(b3_5, q0_5, l03);
+      l10 = subgroupMatrixMultiplyAccumulate(b0_5, q1_5, l10);
+      l11 = subgroupMatrixMultiplyAccumulate(b1_5, q1_5, l11);
+      l12 = subgroupMatrixMultiplyAccumulate(b2_5, q1_5, l12);
+      l13 = subgroupMatrixMultiplyAccumulate(b3_5, q1_5, l13);
+      let b0_6 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 0u) * k_str + kh + 48u, false, k_str);
+      let b1_6 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 8u) * k_str + kh + 48u, false, k_str);
+      let b2_6 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 16u) * k_str + kh + 48u, false, k_str);
+      let b3_6 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 24u) * k_str + kh + 48u, false, k_str);
+      l00 = subgroupMatrixMultiplyAccumulate(b0_6, q0_6, l00);
+      l01 = subgroupMatrixMultiplyAccumulate(b1_6, q0_6, l01);
+      l02 = subgroupMatrixMultiplyAccumulate(b2_6, q0_6, l02);
+      l03 = subgroupMatrixMultiplyAccumulate(b3_6, q0_6, l03);
+      l10 = subgroupMatrixMultiplyAccumulate(b0_6, q1_6, l10);
+      l11 = subgroupMatrixMultiplyAccumulate(b1_6, q1_6, l11);
+      l12 = subgroupMatrixMultiplyAccumulate(b2_6, q1_6, l12);
+      l13 = subgroupMatrixMultiplyAccumulate(b3_6, q1_6, l13);
+      let b0_7 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 0u) * k_str + kh + 56u, false, k_str);
+      let b1_7 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 8u) * k_str + kh + 56u, false, k_str);
+      let b2_7 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 16u) * k_str + kh + 56u, false, k_str);
+      let b3_7 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&k, (sl + 24u) * k_str + kh + 56u, false, k_str);
+      l00 = subgroupMatrixMultiplyAccumulate(b0_7, q0_7, l00);
+      l01 = subgroupMatrixMultiplyAccumulate(b1_7, q0_7, l01);
+      l02 = subgroupMatrixMultiplyAccumulate(b2_7, q0_7, l02);
+      l03 = subgroupMatrixMultiplyAccumulate(b3_7, q0_7, l03);
+      l10 = subgroupMatrixMultiplyAccumulate(b0_7, q1_7, l10);
+      l11 = subgroupMatrixMultiplyAccumulate(b1_7, q1_7, l11);
+      l12 = subgroupMatrixMultiplyAccumulate(b2_7, q1_7, l12);
+      l13 = subgroupMatrixMultiplyAccumulate(b3_7, q1_7, l13);
+      subgroupMatrixStore(&sm_p, 0u, l00, true, 64u);
+      subgroupMatrixStore(&sm_p, 8u, l01, true, 64u);
+      subgroupMatrixStore(&sm_p, 16u, l02, true, 64u);
+      subgroupMatrixStore(&sm_p, 24u, l03, true, 64u);
+      subgroupMatrixStore(&sm_p, 512u, l10, true, 64u);
+      subgroupMatrixStore(&sm_p, 520u, l11, true, 64u);
+      subgroupMatrixStore(&sm_p, 528u, l12, true, 64u);
+      subgroupMatrixStore(&sm_p, 536u, l13, true, 64u);
     }
     workgroupBarrier();
-
-    let cv0 = (s_load + lane) >= s0;
-    let cv1 = (s_load + 32u + lane) >= s0;
-    var any_grew = false;
-    for (var r = 0u; r < 16u; r++) {
-      let v0 = select(kLowest, sm_p[r * 64u + lane] * sc, cv0);
-      let v1 = select(kLowest, sm_p[r * 64u + 32u + lane] * sc, cv1);
-      let tmax = subgroupMax(max(v0, v1));
-      let old_top = rtop[r];
-      let ntop = max(old_top, tmax);
-      let grew = ntop > old_top;
-      let sh = select(1.0, exp(old_top - ntop), grew);
-      any_grew = any_grew || (grew && s0 > 0u);
-      let w0 = select(0.0, exp(v0 - ntop), cv0);
-      let w1 = select(0.0, exp(v1 - ntop), cv1);
-      sm_p[r * 64u + lane] = w0;
-      sm_p[r * 64u + 32u + lane] = w1;
-      let sr = subgroupAdd(w0 + w1);
-      if (lane == 0u) {
-        rsh[r] = sh;
-        rtop[r] = ntop;
-        rsum[r] = rsum[r] * sh + sr;
-      }
+    let k0 = part * 16u;
+    var f0 = vec4<f32>(sm_p[rp + k0 + 0u], sm_p[rp + k0 + 1u], sm_p[rp + k0 + 2u], sm_p[rp + k0 + 3u]) * 0.125;
+    var f1 = vec4<f32>(sm_p[rp + k0 + 4u], sm_p[rp + k0 + 5u], sm_p[rp + k0 + 6u], sm_p[rp + k0 + 7u]) * 0.125;
+    var f2 = vec4<f32>(sm_p[rp + k0 + 8u], sm_p[rp + k0 + 9u], sm_p[rp + k0 + 10u], sm_p[rp + k0 + 11u]) * 0.125;
+    var f3 = vec4<f32>(sm_p[rp + k0 + 12u], sm_p[rp + k0 + 13u], sm_p[rp + k0 + 14u], sm_p[rp + k0 + 15u]) * 0.125;
+    if (skip > 0u) {
+      f0 = select(vec4<f32>(kLowest), f0, vec4<u32>(k0 + 0u) + vec4<u32>(0u, 1u, 2u, 3u) >= vec4<u32>(skip));
+      f1 = select(vec4<f32>(kLowest), f1, vec4<u32>(k0 + 4u) + vec4<u32>(0u, 1u, 2u, 3u) >= vec4<u32>(skip));
+      f2 = select(vec4<f32>(kLowest), f2, vec4<u32>(k0 + 8u) + vec4<u32>(0u, 1u, 2u, 3u) >= vec4<u32>(skip));
+      f3 = select(vec4<f32>(kLowest), f3, vec4<u32>(k0 + 12u) + vec4<u32>(0u, 1u, 2u, 3u) >= vec4<u32>(skip));
     }
+    let mv = max(max(max(f0, f1), f2), f3); var mx = max(max(mv.x, mv.y), max(mv.z, mv.w));
+    mx = max(mx, subgroupShuffleXor(mx, 16u));
+    let grew = mx > top + 40.0; let ntop = select(top, mx, grew); let sh = select(1.0, exp(top - ntop), grew); top = ntop;
+    let w0 = exp(f0 - ntop);
+    let w1 = exp(f1 - ntop);
+    let w2 = exp(f2 - ntop);
+    let w3 = exp(f3 - ntop);
+    let ws = w0 + w1 + w2 + w3;
+    var part_sum = dot(ws, vec4<f32>(1.0));
+    part_sum += subgroupShuffleXor(part_sum, 16u);
+    sum = sum * sh + part_sum;
+    sm_p[rp + k0 + 0u] = w0[0];
+    sm_p[rp + k0 + 1u] = w0[1];
+    sm_p[rp + k0 + 2u] = w0[2];
+    sm_p[rp + k0 + 3u] = w0[3];
+    sm_p[rp + k0 + 4u] = w1[0];
+    sm_p[rp + k0 + 5u] = w1[1];
+    sm_p[rp + k0 + 6u] = w1[2];
+    sm_p[rp + k0 + 7u] = w1[3];
+    sm_p[rp + k0 + 8u] = w2[0];
+    sm_p[rp + k0 + 9u] = w2[1];
+    sm_p[rp + k0 + 10u] = w2[2];
+    sm_p[rp + k0 + 11u] = w2[3];
+    sm_p[rp + k0 + 12u] = w3[0];
+    sm_p[rp + k0 + 13u] = w3[1];
+    sm_p[rp + k0 + 14u] = w3[2];
+    sm_p[rp + k0 + 15u] = w3[3];
+    let any_grew = subgroupAny(grew);
     if (lane == 0u) { wg_grew = select(0u, 1u, any_grew); }
-    let do_rescale = workgroupUniformLoad(&wg_grew) != 0u;
-
-    if (do_rescale) {
-      rescale4(o00, o01, o02, o03, 0u, lane);
-      o00 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 0u, false, 32u);
-      o01 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 8u, false, 32u);
-      o02 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 16u, false, 32u);
-      o03 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 24u, false, 32u);
+    let rescale = workgroupUniformLoad(&wg_grew) != 0u;
+    if (s0 > 0u && rescale) {
+      subgroupMatrixStore(&sm_o, 0u, o00, false, 64u);
+      subgroupMatrixStore(&sm_o, 8u, o01, false, 64u);
+      subgroupMatrixStore(&sm_o, 16u, o02, false, 64u);
+      subgroupMatrixStore(&sm_o, 24u, o03, false, 64u);
+      subgroupMatrixStore(&sm_o, 32u, o04, false, 64u);
+      subgroupMatrixStore(&sm_o, 40u, o05, false, 64u);
+      subgroupMatrixStore(&sm_o, 48u, o06, false, 64u);
+      subgroupMatrixStore(&sm_o, 56u, o07, false, 64u);
+      subgroupMatrixStore(&sm_o, 512u, o10, false, 64u);
+      subgroupMatrixStore(&sm_o, 520u, o11, false, 64u);
+      subgroupMatrixStore(&sm_o, 528u, o12, false, 64u);
+      subgroupMatrixStore(&sm_o, 536u, o13, false, 64u);
+      subgroupMatrixStore(&sm_o, 544u, o14, false, 64u);
+      subgroupMatrixStore(&sm_o, 552u, o15, false, 64u);
+      subgroupMatrixStore(&sm_o, 560u, o16, false, 64u);
+      subgroupMatrixStore(&sm_o, 568u, o17, false, 64u);
       workgroupBarrier();
-      rescale4(o04, o05, o06, o07, 0u, lane);
-      o04 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 0u, false, 32u);
-      o05 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 8u, false, 32u);
-      o06 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 16u, false, 32u);
-      o07 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 24u, false, 32u);
+      for (var c = part * 32u; c < part * 32u + 32u; c++) { sm_o[rp + c] = sm_o[rp + c] * sh; }
       workgroupBarrier();
-      rescale4(o10, o11, o12, o13, 8u, lane);
-      o10 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 0u, false, 32u);
-      o11 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 8u, false, 32u);
-      o12 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 16u, false, 32u);
-      o13 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 24u, false, 32u);
-      workgroupBarrier();
-      rescale4(o14, o15, o16, o17, 8u, lane);
-      o14 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 0u, false, 32u);
-      o15 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 8u, false, 32u);
-      o16 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 16u, false, 32u);
-      o17 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 24u, false, 32u);
+      o00 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 0u, false, 64u);
+      o01 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 8u, false, 64u);
+      o02 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 16u, false, 64u);
+      o03 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 24u, false, 64u);
+      o04 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 32u, false, 64u);
+      o05 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 40u, false, 64u);
+      o06 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 48u, false, 64u);
+      o07 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 56u, false, 64u);
+      o10 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 512u, false, 64u);
+      o11 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 520u, false, 64u);
+      o12 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 528u, false, 64u);
+      o13 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 536u, false, 64u);
+      o14 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 544u, false, 64u);
+      o15 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 552u, false, 64u);
+      o16 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 560u, false, 64u);
+      o17 = subgroupMatrixLoad<subgroup_matrix_result<f32, 8, 8>>(&sm_o, 568u, false, 64u);
     }
-
-    for (var ks = 0u; ks < 64u; ks += 8u) {
-      let p0 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&sm_p, 0u * 64u + ks, false, 64u);
-      let p1 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&sm_p, 8u * 64u + ks, false, 64u);
-      let vb = (s_load + ks) * v_str + vh;
+    for (var ks = 0u; ks < 32u; ks += 8u) {
+      let p0 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&sm_p, 0u + ks, false, 64u);
+      let p1 = subgroupMatrixLoad<subgroup_matrix_left<f32, 8, 8>>(&sm_p, 512u + ks, false, 64u);
+      let vb = (sl + ks) * v_str + vh;
       let v0 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&v, vb + 0u, false, v_str);
       let v1 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&v, vb + 8u, false, v_str);
       let v2 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&v, vb + 16u, false, v_str);
       let v3 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&v, vb + 24u, false, v_str);
-      o00 = subgroupMatrixMultiplyAccumulate(p0, v0, o00); o01 = subgroupMatrixMultiplyAccumulate(p0, v1, o01);
-      o02 = subgroupMatrixMultiplyAccumulate(p0, v2, o02); o03 = subgroupMatrixMultiplyAccumulate(p0, v3, o03);
-      o10 = subgroupMatrixMultiplyAccumulate(p1, v0, o10); o11 = subgroupMatrixMultiplyAccumulate(p1, v1, o11);
-      o12 = subgroupMatrixMultiplyAccumulate(p1, v2, o12); o13 = subgroupMatrixMultiplyAccumulate(p1, v3, o13);
       let v4 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&v, vb + 32u, false, v_str);
       let v5 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&v, vb + 40u, false, v_str);
       let v6 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&v, vb + 48u, false, v_str);
       let v7 = subgroupMatrixLoad<subgroup_matrix_right<f32, 8, 8>>(&v, vb + 56u, false, v_str);
-      o04 = subgroupMatrixMultiplyAccumulate(p0, v4, o04); o05 = subgroupMatrixMultiplyAccumulate(p0, v5, o05);
-      o06 = subgroupMatrixMultiplyAccumulate(p0, v6, o06); o07 = subgroupMatrixMultiplyAccumulate(p0, v7, o07);
-      o14 = subgroupMatrixMultiplyAccumulate(p1, v4, o14); o15 = subgroupMatrixMultiplyAccumulate(p1, v5, o15);
-      o16 = subgroupMatrixMultiplyAccumulate(p1, v6, o16); o17 = subgroupMatrixMultiplyAccumulate(p1, v7, o17);
+      o00 = subgroupMatrixMultiplyAccumulate(p0, v0, o00);
+      o01 = subgroupMatrixMultiplyAccumulate(p0, v1, o01);
+      o02 = subgroupMatrixMultiplyAccumulate(p0, v2, o02);
+      o03 = subgroupMatrixMultiplyAccumulate(p0, v3, o03);
+      o04 = subgroupMatrixMultiplyAccumulate(p0, v4, o04);
+      o05 = subgroupMatrixMultiplyAccumulate(p0, v5, o05);
+      o06 = subgroupMatrixMultiplyAccumulate(p0, v6, o06);
+      o07 = subgroupMatrixMultiplyAccumulate(p0, v7, o07);
+      o10 = subgroupMatrixMultiplyAccumulate(p1, v0, o10);
+      o11 = subgroupMatrixMultiplyAccumulate(p1, v1, o11);
+      o12 = subgroupMatrixMultiplyAccumulate(p1, v2, o12);
+      o13 = subgroupMatrixMultiplyAccumulate(p1, v3, o13);
+      o14 = subgroupMatrixMultiplyAccumulate(p1, v4, o14);
+      o15 = subgroupMatrixMultiplyAccumulate(p1, v5, o15);
+      o16 = subgroupMatrixMultiplyAccumulate(p1, v6, o16);
+      o17 = subgroupMatrixMultiplyAccumulate(p1, v7, o17);
     }
     workgroupBarrier();
   }
-
-  subgroupMatrixStore(&sm_p, 0u * 64u + 0u, o00, false, 64u);
-  subgroupMatrixStore(&sm_p, 0u * 64u + 8u, o01, false, 64u);
-  subgroupMatrixStore(&sm_p, 0u * 64u + 16u, o02, false, 64u);
-  subgroupMatrixStore(&sm_p, 0u * 64u + 24u, o03, false, 64u);
-  subgroupMatrixStore(&sm_p, 0u * 64u + 32u, o04, false, 64u);
-  subgroupMatrixStore(&sm_p, 0u * 64u + 40u, o05, false, 64u);
-  subgroupMatrixStore(&sm_p, 0u * 64u + 48u, o06, false, 64u);
-  subgroupMatrixStore(&sm_p, 0u * 64u + 56u, o07, false, 64u);
-  subgroupMatrixStore(&sm_p, 8u * 64u + 0u, o10, false, 64u);
-  subgroupMatrixStore(&sm_p, 8u * 64u + 8u, o11, false, 64u);
-  subgroupMatrixStore(&sm_p, 8u * 64u + 16u, o12, false, 64u);
-  subgroupMatrixStore(&sm_p, 8u * 64u + 24u, o13, false, 64u);
-  subgroupMatrixStore(&sm_p, 8u * 64u + 32u, o14, false, 64u);
-  subgroupMatrixStore(&sm_p, 8u * 64u + 40u, o15, false, 64u);
-  subgroupMatrixStore(&sm_p, 8u * 64u + 48u, o16, false, 64u);
-  subgroupMatrixStore(&sm_p, 8u * 64u + 56u, o17, false, 64u);
+  subgroupMatrixStore(&sm_p, 0u, o00, false, 64u);
+  subgroupMatrixStore(&sm_p, 8u, o01, false, 64u);
+  subgroupMatrixStore(&sm_p, 16u, o02, false, 64u);
+  subgroupMatrixStore(&sm_p, 24u, o03, false, 64u);
+  subgroupMatrixStore(&sm_p, 32u, o04, false, 64u);
+  subgroupMatrixStore(&sm_p, 40u, o05, false, 64u);
+  subgroupMatrixStore(&sm_p, 48u, o06, false, 64u);
+  subgroupMatrixStore(&sm_p, 56u, o07, false, 64u);
+  subgroupMatrixStore(&sm_p, 512u, o10, false, 64u);
+  subgroupMatrixStore(&sm_p, 520u, o11, false, 64u);
+  subgroupMatrixStore(&sm_p, 528u, o12, false, 64u);
+  subgroupMatrixStore(&sm_p, 536u, o13, false, 64u);
+  subgroupMatrixStore(&sm_p, 544u, o14, false, 64u);
+  subgroupMatrixStore(&sm_p, 552u, o15, false, 64u);
+  subgroupMatrixStore(&sm_p, 560u, o16, false, 64u);
+  subgroupMatrixStore(&sm_p, 568u, o17, false, 64u);
   workgroupBarrier();
-  for (var r = 0u; r < 16u; r++) {
-    let row = r_load + r;
-    if (row >= r_orig && row < Pq) {
-      let inv = 1.0 / rsum[r];
-      let ob = row * C + hd * 64u;
-      out[ob + lane] = sm_p[r * 64u + lane] * inv;
-      out[ob + 32u + lane] = sm_p[r * 64u + 32u + lane] * inv;
-    }
+  let tok = r_load + row;
+  if (tok >= r_orig) {
+    let inv = 1.0 / sum; let ob = tok * C + hd * 64u;
+    for (var c = part * 32u; c < part * 32u + 32u; c++) { out[ob + c] = sm_p[rp + c] * inv; }
   }
 }
 
