@@ -1401,7 +1401,8 @@ and message norms. Everything else LightGlue needs is already in `Ops`.
   fixed), at every level. Against a float64 run at fixed depth the matchabilities are as close as before: rms
   1.4e-5 to 1.7e-5 for LighterGlue (before: 1.6e-5 to 1.8e-5), 2.9e-6 to 3.8e-6 for LightGlue-ALIKED (3.3e-6 to
   4.6e-6). `tests/simd_test.cpp` checks every kernel against double precision at every length up to 100.
-- **Threads** now spin for about 50 us before they sleep, so consecutive small operations do not wake them each time.
+- **Threads** on x86-64 spin for about 50 us before they sleep, so consecutive small operations do not wake them each
+  time. Not on Apple silicon: there it made LightGlue 3 to 11 % slower.
 - **On the host, for every backend:** FlexGlue's mutual nearest neighbours are branch-free, and the host read-out
   sorts only logits within 2 of the largest: the 1.5-entmax threshold is never below -1 in (logit - top) / 2, so
   smaller ones cannot be in its support.

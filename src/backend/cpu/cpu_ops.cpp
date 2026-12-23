@@ -280,13 +280,13 @@ struct ScopedSingleThreadBlas {
 #endif
 };
 
+#if defined(__x86_64__)
 inline void cpu_relax() {
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__GNUC__) || defined(__clang__)
   __builtin_ia32_pause();
-#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-  __asm__ __volatile__("yield");
 #endif
 }
+#endif
 
 class ThreadPool {
  public:
@@ -357,24 +357,33 @@ class ThreadPool {
     }
     cv_.notify_all();
     task();
-    for (int spin = 0; remaining_.load(std::memory_order_acquire) > 0; ++spin) {
-      if (spin < 1024) cpu_relax();
-      else std::this_thread::yield();
-    }
+#if defined(__x86_64__)
+    for (int spin = 0; spin < 1024 && remaining_.load(std::memory_order_acquire) > 0; ++spin) cpu_relax();
+#endif
+    while (remaining_.load(std::memory_order_acquire) > 0) std::this_thread::yield();
     task_ = nullptr;
   }
 
-  // Waits up to about 50 us for the next task: waking a sleeping thread costs as much as a small operation.
+  // Waits a moment for the next task before the caller sleeps. On x86-64 up to about 50 us: waking a thread there
+  // costs as much as a small operation. Elsewhere only briefly: on Apple silicon the long wait made LightGlue 3 to
+  // 11 % slower.
   uint64_t spin_for_work(uint64_t seen) const {
+#if defined(__x86_64__)
     const auto start = std::chrono::steady_clock::now();
-    for (;;) {
+    do {
       for (int i = 0; i < 64; ++i) {
         const uint64_t g = gen_.load(std::memory_order_acquire);
         if (g != seen) return g;
         cpu_relax();
       }
-      if (std::chrono::steady_clock::now() - start > std::chrono::microseconds(50)) return seen;
+    } while (std::chrono::steady_clock::now() - start < std::chrono::microseconds(50));
+#else
+    for (int i = 0; i < 256; ++i) {
+      const uint64_t g = gen_.load(std::memory_order_acquire);
+      if (g != seen) return g;
     }
+#endif
+    return seen;
   }
 
   void worker_loop() {
