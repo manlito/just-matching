@@ -1296,12 +1296,12 @@ kernel void k_mm_t(device real* x [[buffer(0)]], device real* w [[buffer(1)]], d
   template [[host_name(NAME)]] kernel void k_mm_t<O, MR, NR, NG>(                                            \
       device real*, device real*, device const real*, device const real*, constant int&, constant int&,      \
       constant int&, constant float&, device O*, uint2);
-JMT_MM_INST("k_mm", real, 32, 64, 2)
 #ifdef JMT_FP16
+JMT_MM_INST("k_mm", real, 32, 64, 2)
 JMT_MM_INST("k_mm_wide", real, 32, 128, 4)
 JMT_MM_INST("k_mm_f32", float, 32, 64, 2)
 #else
-JMT_MM_INST("k_mm_32", real, 32, 32, 2)
+JMT_MM_INST("k_mm", real, 16, 32, 1)
 #endif
 
 // Flash attention with D channels per head, NSG independent SIMD groups per TG (sharing K/V in L1 cache).
