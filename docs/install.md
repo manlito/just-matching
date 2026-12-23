@@ -55,6 +55,7 @@ This gives the static library `libjmt.a`, the single public header `jmt/jmt.h` a
 | Option | Default | Meaning |
 |---|---|---|
 | `JMT_CUDA` | `AUTO` | `AUTO` = build it when a CUDA compiler is found, `ON` = require it, `OFF` |
+| `CMAKE_CUDA_ARCHITECTURES` | nvcc's oldest (`75` with CUDA 13) | which GPUs to compile for. Set `native` for the GPU of this machine: code for `80` (Ampere) and newer has faster FP16 kernels, which a build for `75` alone does not use on any GPU |
 | `JMT_METAL` | `AUTO` | `AUTO` = build it on Apple platforms, `ON` = require it, `OFF` |
 | `JMT_WEBGPU` | `AUTO` | `AUTO` = build it when Dawn (or, under Emscripten, emdawnwebgpu) is found, `ON` = require it, `OFF` |
 | `JMT_DAWN_DIR`, `JMT_EMDAWNWEBGPU_DIR` | `third_party/webgpu/…` | where Dawn's release and emdawnwebgpu are unpacked |

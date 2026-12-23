@@ -1432,6 +1432,42 @@ M5 Pro, 2048 keypoints per image, Berlin pair, old and new builds alternated, be
 - **Open:** with `JMT_METAL_MPP=0` (the path of systems before macOS 26) `ops_metal`, `ops_metal_fp16` and
   `lightglue-aliked_metal_berlin1-berlin2` fail, as they did before this pass.
 
+## Notes from the CUDA pass on Ada (December 2026)
+
+Machine: a rented NVIDIA L4 (AD104, sm_89, 60 SMs, 72 W), CUDA 13.2. The kernels had only been tuned on Turing. Times
+are medians per pair under sustained load, old and new builds interleaved. FlexGlue ran with random weights of its
+shapes, LightGlue and LighterGlue with their own on the LaMAR pair.
+
+| | FP32 before | FP32 after | FP16 before | FP16 after |
+|---|---|---|---|---|
+| FlexGlue, match (512 px, 9 layers) | 137.5 | 136.4 | 56.7 | 52.8 |
+| FlexGlue, describe one image | 16.1 | 16.4 | 9.5 | 8.3 |
+| LightGlue (ALIKED), match | 13.2 | 12.7 | 6.1 | 5.6 |
+| LighterGlue (XFeat), match | 5.13 | 5.08 | 3.10 | 2.84 |
+
+- **FP16 products** (`k_gemm_async`): `cp.async` copies the tiles of the next 2 or 3 steps while one is computed. No
+  tile passes through registers, so a warp can hold 64 x 32 outputs, and blocks of 128 x 128 fit in 48 KB. Alone,
+  on random operands, large products take 15 to 40 % less time, small ones about 10 %; in the pipeline it is less.
+- **Rounds of blocks**: the L4 has 60 SMs, so 64 blocks take two rounds and the second is nearly empty. The product
+  picks its block by how full the rounds are. Attention with 4 heads of 64 and about 2000 queries takes 12 warps
+  instead of 8 (12 to 20 % less time), with one head of 96, 3 warps and longer steps (4 to 10 % less).
+- **Which code runs** is decided by the architecture the kernel was compiled for (`cudaFuncGetAttributes`), not by the
+  GPU. sm_75 code keeps the kernels tuned on Turing, also on a newer GPU. The wheels hold both. `JMT_CUDA_ASYNC=0`
+  turns the new paths off.
+- **Results**: FlexGlue's outputs are bit for bit those of the old build, in both modes. LightGlue in FP32 gives the CPU
+  backend's matches (348 and 281); LighterGlue in FP16 280 of the 281, where the old build shared 279. `ops_test` has
+  products and attention of the models' sizes now, which reach the new blocks.
+- **The L4 is power-limited**: under load it drops from 2.0 to between 1.1 and 1.6 GHz. Comparisons need random operands
+  (zeros use less power, which flatters a kernel by 15 to 25 %), a warm-up and sustained runs.
+- **Tried and dropped:** `cp.async` in FP32 products (30 to 60 % slower: the split into halves then goes through shared
+  memory) and in attention (no gain in FP16, 25 % slower in FP32); 128 x 64 blocks and unrolling in FP32 products;
+  8 outputs a thread in `k_dwconv7_vec` (25 % slower); accumulating FP32 products inside `mma` (Ada truncates as
+  Turing does: 10 times the error, and biased).
+- **Profile**: the first use of a kernel includes loading it. `upload` and `preprocess` show 4 to 5 ms for that, once.
+- **Not done:** FP32 products and FlexGlue's attention are unchanged; they are what is left of the time. Not measured:
+  other GPUs (Turing runs its old kernels; compiled for sm_75, 80 and 89), FlexGlue's own weights on the L4, and the
+  golden files, which were too large to upload.
+
 ## Python package
 
 As just-ba's (its document 08 and decisions D111 to D116, D129, D152), adapted to this library.
