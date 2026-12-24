@@ -7,7 +7,8 @@
 //
 // Matrix products: FP16 runs on the tensor cores via direct mma.sync.m16n8k8 + ldmatrix (k_gemm_mma),
 // with double-buffered XOR-swizzled shared memory (64x128x32 for large grids, 64x64x32 for small grids /
-// narrow outputs), 128-bit global loads, compile-time activations, and a direct register epilogue. FP32
+// narrow outputs), 128-bit global loads, compile-time activations, and a direct register epilogue. In code
+// built for sm_80 on, k_gemm_async takes its place, with larger blocks and asynchronous copies. FP32
 // runs split-FP16 tensor cores (k_gemm_split, pre-splitting static weights into hi+lo half pairs with
 // per-slice IEEE FP32 accumulation), or plain float k_gemm when JMT_CUDA_SPLIT=0. Narrow outputs
 // (cout <= 8) use a coalesced warp dot product (k_matvec). Slices are zero-copy strided views; FlexGlue
@@ -31,6 +32,7 @@
 // backend is destroyed. JMT_CUDA_GEMM picks how many columns the matrix product loads per step (k8, k16),
 // for tuning. JMT_CUDA_TENSOR=0 keeps FP16 mode off the tensor cores. JMT_CUDA_FLASH: 0 as above, or the
 // warps per attention block (4, 8, 16). JMT_CUDA_READOUT=0: the read-out's selection on host threads.
+// JMT_CUDA_ASYNC=0: the paths of sm_75 (no k_gemm_async, no attention blocks fitted to the number of SMs).
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
@@ -833,6 +835,176 @@ k_gemm_mma(const __half* __restrict__ x, const __half* __restrict__ w, const flo
       }
     }
   }
+}
+
+// Copies from global to shared memory that run beside the computation (sm_80 on): commit closes the group of
+// the copies issued so far, wait returns when at most N groups are pending. A copy with !ok writes zeros.
+// Code for older GPUs copies at once; it is never launched (see async_).
+__device__ __forceinline__ void copy16_async(__half* dst, const __half* src, bool ok) {
+#if __CUDA_ARCH__ >= 800
+  const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(d), "l"(src), "r"(ok ? 16 : 0) : "memory");
+#else
+  *reinterpret_cast<uint4*>(dst) = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
+#endif
+}
+__device__ __forceinline__ void copy_commit() {
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template <int N>
+__device__ __forceinline__ void copy_wait() {
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
+
+// p[i]; i is only known at run time (an indexed array would go through memory).
+__device__ __forceinline__ float pick4(const float* p, int i) {
+  const float a = i & 1 ? p[1] : p[0], b = i & 1 ? p[3] : p[2];
+  return i & 2 ? b : a;
+}
+
+// k_gemm_mma for sm_80 on: the tiles of the next STAGES - 1 steps are on their way to shared memory while one
+// is computed, without passing through registers. That leaves registers for warps of 64 x 32 outputs, which
+// read each tile from shared memory half as often. In the epilogue the 4 threads of a row, which hold 2
+// neighbouring outputs of each of its 8-output tiles, trade them: each then stores one whole tile, 16 bytes
+// at a time. Limits: as k_gemm_mma, and cin % 32 == 0.
+// Grid: ceil(cout / BN) x ceil(n / BM) x batches.
+template <typename O, int BM, int BN, int STAGES, int WM, int ACT>
+__global__ void __launch_bounds__((BM / WM) * (BN / 32) * 32, 1)
+k_gemm_async(const __half* __restrict__ x, const __half* __restrict__ w, const float* __restrict__ bias, Gemm a,
+             O* __restrict__ out) {
+  constexpr int BK = 32, WN = 32, KV = BK / 8, WR = BM / WM, WC = BN / WN, THREADS = WR * WC * 32;
+  constexpr int MR = WM / 16, NC = WN / 8;  // 16 x 8 tiles of a warp
+  constexpr int JX = BM * KV / THREADS, JW = BN * KV / THREADS;
+  static_assert(MR % 2 == 0, "tile dims must align to ldmatrix.x4");
+  static_assert(JX * THREADS == BM * KV && JW * THREADS == BN * KV, "loads must divide evenly among threads");
+  __shared__ __align__(16) __half xs[STAGES][BM * BK];
+  __shared__ __align__(16) __half ws[STAGES][BN * BK];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wr = warp / WC, wc = warp % WC;
+  const int lrow = lane & 7, lmat = lane >> 3, g = lane >> 2, tig = lane & 3;
+  const int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN + wc * WN, steps = a.cin / BK;
+  x += blockIdx.z * a.x_batch, w += blockIdx.z * a.w_batch, out += blockIdx.z * a.o_batch;
+
+  const __half* xp[JX];
+  const __half* wp[JW];
+  bool wok[JW];
+  #pragma unroll
+  for (int j = 0; j < JX; ++j) {
+    const int e = tid + j * THREADS;
+    xp[j] = x + static_cast<long long>(min(row0 + e / KV, a.n - 1)) * a.x_row + (e % KV) * 8;
+  }
+  #pragma unroll
+  for (int j = 0; j < JW; ++j) {
+    const int e = tid + j * THREADS, o = blockIdx.x * BN + e / KV;
+    wok[j] = o < a.cout;
+    wp[j] = w + static_cast<long long>(wok[j] ? o : 0) * a.w_out + (e % KV) * 8;
+  }
+  // Where the j-th load of a thread goes in a tile: XOR swizzle, as in k_gemm_mma.
+  auto slot = [&](int j) {
+    const int e = tid + j * THREADS, r = e / KV;
+    return r * BK + (((e % KV) ^ ((r >> 1) & 3)) << 3);
+  };
+  auto issue = [&](int s) {
+    #pragma unroll
+    for (int j = 0; j < JX; ++j) copy16_async(&xs[s][slot(j)], xp[j], true), xp[j] += BK;
+    #pragma unroll
+    for (int j = 0; j < JW; ++j) copy16_async(&ws[s][slot(j)], wp[j], wok[j]), wp[j] += BK;
+  };
+
+  float acc[MR][NC][4];
+  #pragma unroll
+  for (int mr = 0; mr < MR; ++mr)
+    #pragma unroll
+    for (int nc = 0; nc < NC; ++nc) acc[mr][nc][0] = acc[mr][nc][1] = acc[mr][nc][2] = acc[mr][nc][3] = 0.0f;
+
+  #pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    if (s < steps) issue(s);
+    copy_commit();
+  }
+  int cur = 0;
+  for (int step = 0; step < steps; ++step) {
+    copy_wait<STAGES - 2>();
+    __syncthreads();  // the tiles of this step have arrived, and those of the one before have been read
+    if (step + STAGES - 1 < steps) issue(cur == 0 ? STAGES - 1 : cur - 1);
+    copy_commit();
+    #pragma unroll
+    for (int kq = 0; kq < KV; ++kq) {
+      const int k_off = (kq ^ ((lrow >> 1) & 3)) << 3;
+      unsigned af[MR][2], bf[NC];
+      #pragma unroll
+      for (int mr = 0; mr < MR; mr += 2) {
+        unsigned tmp[4];
+        ldsm_x4(tmp, &xs[cur][(wr * WM + mr * 16 + lmat * 8 + lrow) * BK + k_off]);
+        af[mr][0] = tmp[0], af[mr][1] = tmp[1], af[mr + 1][0] = tmp[2], af[mr + 1][1] = tmp[3];
+      }
+      ldsm_x4(bf, &ws[cur][(wc * WN + lmat * 8 + lrow) * BK + k_off]);
+      #pragma unroll
+      for (int mr = 0; mr < MR; ++mr)
+        #pragma unroll
+        for (int nc = 0; nc < NC; ++nc) mma16816(acc[mr][nc], af[mr][0], af[mr][1], bf[nc]);
+    }
+    cur = cur + 1 == STAGES ? 0 : cur + 1;
+  }
+
+  const O* res = a.residual ? static_cast<const O*>(a.residual) + blockIdx.z * a.o_batch : nullptr;
+  const float scale = a.scale;
+  float b[2][NC];
+  #pragma unroll
+  for (int nc = 0; nc < NC; ++nc)
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int col = col0 + nc * 8 + 2 * tig + i;
+      b[i][nc] = bias && col < a.cout ? bias[col] : 0.0f;
+    }
+  const bool whole = col0 + WN <= a.cout && a.o_row % 8 == 0 && a.o_batch % 8 == 0;
+  #pragma unroll
+  for (int mr = 0; mr < MR; ++mr)
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int row = row0 + wr * WM + mr * 16 + g + 8 * half;
+      const long long at = static_cast<long long>(row) * a.o_row + col0;
+      float p[2][NC];  // outputs nc * 8 + 2 tig + i
+      #pragma unroll
+      for (int nc = 0; nc < NC; ++nc)
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) p[i][nc] = activate_c<ACT>(acc[mr][nc][2 * half + i] * scale + b[i][nc]);
+      if (whole) {
+        float v[8];  // outputs 8 tig ... + 7
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          float q[4];  // q[s]: from lane ^ s
+          q[0] = pick4(p[i], tig);
+          #pragma unroll
+          for (int s = 1; s < 4; ++s) q[s] = __shfl_xor_sync(0xffffffffu, pick4(p[i], tig ^ s), s);
+          #pragma unroll
+          for (int c = 0; c < 4; ++c) v[2 * c + i] = pick4(q, tig ^ c);
+        }
+        if (row >= a.n) continue;
+        constexpr int V = 16 / sizeof(O);
+        #pragma unroll
+        for (int c = 0; c < 8; c += V) {
+          if (res) {
+            float r[V];
+            ld16(res + at + tig * 8 + c, r);
+            #pragma unroll
+            for (int i = 0; i < V; ++i) v[c + i] += r[i];
+          }
+          st16(out + at + tig * 8 + c, v + c);
+        }
+      } else if (row < a.n) {
+        #pragma unroll
+        for (int nc = 0; nc < NC; ++nc)
+          #pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int c = nc * 8 + 2 * tig + i;
+            if (col0 + c < a.cout) st(out + at + c, p[i][nc] + (res ? ld(res[at + c]) : 0.0f));
+          }
+      }
+    }
 }
 
 // FP32 Split-FP16 Tensor Core GEMM (kPlain only, w_in == 1):
@@ -2501,6 +2673,12 @@ class CudaOps : public Ops {
     if ((e = std::getenv("JMT_CUDA_READOUT"))) readout_device_ = std::atoi(e) != 0;
     if ((e = std::getenv("JMT_CUDA_FLASH"))) flash_ = std::atoi(e);
     if ((e = std::getenv("JMT_CUDA_SPLIT"))) split_ = std::atoi(e) != 0;
+    if ((e = std::getenv("JMT_CUDA_ASYNC"))) async_ = std::atoi(e) != 0;
+    // The code this process runs decides, not the GPU: a build for sm_75 alone also runs on newer ones.
+    cudaFuncAttributes attr{};
+    JMT_CUDA_CHECK(cudaFuncGetAttributes(&attr, k_gemm_async<__half, 64, 64, 4, 32, kNoAct>));
+    async_ = async_ && attr.ptxVersion >= 80;
+    JMT_CUDA_CHECK(cudaDeviceGetAttribute(&sms_, cudaDevAttrMultiProcessorCount, device));
     threads_ = std::max(1u, std::thread::hardware_concurrency());
   }
   ~CudaOps() override {
@@ -2853,6 +3031,17 @@ class CudaOps : public Ops {
                           v.offset % 8 == 0 && v.stride % 8 == 0;
     if (flash_ && (d == 64 || d == 96) && (kHalf ? tensor_ != 0 : split_) && aligned8) {
       g_profile.tag("attention P %d S %d", P, S);
+      // One block per SM: when the usual 8 warps make slightly more blocks than there are SMs, a second round
+      // runs nearly empty; 12 warps then make one round of it. With 96 channels and one round, 3 warps leave
+      // room for steps of 48 (FP32: 24) source tokens, which hide more of the latency of the loads.
+      const auto blocks = [&](int warps) { return static_cast<long long>((P + 16 * warps - 1) / (16 * warps)) * heads; };
+      if (async_ && flash_ == 1 && (d == 64 ? blocks(8) > sms_ && blocks(12) <= sms_ : blocks(3) <= sms_)) {
+        static const auto wide = shared_first(k_flash<R, 12, 1, 64, 4>), slim = shared_first(k_flash<R, 3, 1, 96, kHalf ? 6 : 3>);
+        const int w = d == 64 ? 12 : 3;
+        launch_grid(d == 64 ? wide : slim, dim3((P + 16 * w - 1) / (16 * w), heads), dim3(32 * w), q.template ptr<R>(),
+                    k.template ptr<R>(), v.template ptr<R>(), P, S, q.stride, k.stride, v.stride, q.c, out->template ptr<R>());
+        return out;
+      }
       // Auto (flash_ == 1): for d=64 FP16, 8 warps x 2 blocks/SM with KT=32 (18 KB smem, 0 spills) is fastest
       // when blocks fill the GPU; for d=64 FP32 and d=96, 8 warps (0 spills) drops to 4 for small P * heads.
       if (d == 64 && kHalf && flash_ == 1 && ((P + 127) / 128) * heads >= 24) {
@@ -3288,8 +3477,35 @@ class CudaOps : public Ops {
     }
   }
 
+  template <typename Kernel>
+  static Kernel shared_first(Kernel k) {
+    prefer_shared(k);
+    return k;
+  }
+  template <typename O, int BM, int BN, int STAGES, int WM>
+  void launch_async(const __half* x, const __half* w, const float* bias, Gemm a, O* out, int batches) {
+    static const auto plain = shared_first(k_gemm_async<O, BM, BN, STAGES, WM, kNoAct>);
+    static const auto gelu = shared_first(k_gemm_async<O, BM, BN, STAGES, WM, kGelu>);
+    static const auto relu = shared_first(k_gemm_async<O, BM, BN, STAGES, WM, kRelu>);
+    launch_grid(a.act == kGelu ? gelu : a.act == kRelu ? relu : plain,
+                dim3((a.cout + BN - 1) / BN, (a.n + BM - 1) / BM, batches), dim3((BM / WM) * (BN / 32) * 32), x, w, bias, a,
+                out);
+  }
+
   template <typename O>
   void gemm_mma(const __half* x, const __half* w, const float* bias, Gemm a, O* out, int batches) {
+    if (async_ && a.cin % 32 == 0) {
+      // Large blocks read x and w fewer times, but fill whole rounds of all SMs less well. They run where at
+      // most a fifth of their rounds is idle; blocks of half the size where those make at least 4 rounds.
+      const auto blocks = [&](int m, int o) {
+        return static_cast<long long>((a.cout + o - 1) / o) * ((a.n + m - 1) / m) * batches;
+      };
+      const long long large = blocks(128, 128), rounds = (large + sms_ - 1) / sms_;
+      if (rounds >= 2 && 5 * large >= 4 * rounds * sms_ && a.cout > 96) launch_async<O, 128, 128, 3, 64>(x, w, bias, a, out, batches);
+      else if (blocks(128, 64) >= 4 * sms_) launch_async<O, 128, 64, 3, 64>(x, w, bias, a, out, batches);
+      else launch_async<O, 64, 64, 4, 32>(x, w, bias, a, out, batches);
+      return;
+    }
     // XOR-swizzled 64x128x32 (24 KB, 2 blocks/SM) for large wide shapes, 64x64x32 (16 KB, 4 blocks/SM)
     // for smaller grids / narrow outputs, and 64x64x16 fallback when cin % 32 != 0.
     const bool k32 = a.cin % 32 == 0;
@@ -3384,6 +3600,8 @@ class CudaOps : public Ops {
   bool split_ = true;           // JMT_CUDA_SPLIT=0: FP32 attention through the float logits buffer
   int chunk_ = 8, threads_ = 1;
   int tensor_ = 1;    // FP16: use the tensor cores (JMT_CUDA_TENSOR=0 turns them off)
+  bool async_ = true;  // code for sm_80 on: k_gemm_async, and attention blocks picked by SM count (JMT_CUDA_ASYNC=0: off)
+  int sms_ = 1;        // the GPU's streaming multiprocessors
   int mma_mode_ = 1;  // JMT_CUDA_MMA=0: fall back to legacy WMMA k_gemm_tc
 };
 

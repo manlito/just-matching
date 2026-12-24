@@ -3,6 +3,7 @@
 // weights or golden files.
 //   ops_test metal|cuda|webgpu[:fp16]
 // Tolerance relative to the largest value of the CPU result: 1e-5 in FP32, 1e-2 in FP16.
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -214,6 +215,25 @@ int main(int argc, char** argv) {
       check(base == 0 ? "attention rising logits" : "attention very negative logits",
             cpu->attention(cpu->upload(q.data(), 1, P, c), cpu->upload(k.data(), 1, N, c), cpu->upload(v.data(), 1, N, c), heads),
             gpu->attention(gpu->upload(q.data(), 1, P, c), gpu->upload(k.data(), 1, N, c), gpu->upload(v.data(), 1, N, c), heads));
+    }
+    // Sizes of the models, where backends pick larger blocks: whole and partial tiles at both edges.
+    for (auto s : {std::array<int, 3>{2048, 512, 768}, {4001, 256, 1000}, {4001, 128, 1004}, {3990, 512, 512}, {1025, 192, 192}}) {
+      auto [a, b] = both(1, s[0], s[1], 1.0f);
+      const jmt::Param& wt = rnd.param({s[2], s[1]}, 1.0f / std::sqrt(static_cast<float>(s[1])));
+      const jmt::Param& bias = rnd.param({s[2]}, 0.5f);
+      const std::string tag = " n" + std::to_string(s[0]) + " " + std::to_string(s[1]) + "->" + std::to_string(s[2]);
+      check("linear" + tag, cpu->linear(a, wt, nullptr), gpu->linear(b, wt, nullptr));
+      auto [ra, rb] = both(1, s[0], s[2], 1.0f);
+      check("linear gelu + residual" + tag, cpu->linear_fused(a, wt, &bias, jmt::Act::Gelu, ra),
+            gpu->linear_fused(b, wt, &bias, jmt::Act::Gelu, rb));
+    }
+    for (auto s : {std::array<int, 4>{2000, 1001, 4, 64}, {700, 333, 1, 96}, {2048, 1700, 1, 96}}) {
+      const int c = s[2] * s[3];
+      auto [qa, qb] = both(1, s[0], c, 3.0f);
+      auto [ka, kb] = both(1, s[1], c, 3.0f);
+      auto [va, vb] = both(1, s[1], c, 2.0f);
+      check("attention P" + std::to_string(s[0]) + " S" + std::to_string(s[1]) + " " + std::to_string(s[2]) + "x" + std::to_string(s[3]),
+            cpu->attention(qa, ka, va, s[2]), gpu->attention(qb, kb, vb, s[2]));
     }
     for (int side : {8, 32, 64}) {
       const int N = 300, d = 64;

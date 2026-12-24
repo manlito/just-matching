@@ -29,6 +29,9 @@ pairs it went from 32 to 27 ms in FP32 and from 24 to 21 ms in FP16. On an RTX 2
 | Fixed depth | 37 | 27 | 14 | 71 | 95 to 99 | 10 to 11 | 94 to 98 | 10 to 11 |
 | Adaptive | 15 to 26 | 38 to 67 | 6 to 11 | 91 to 167 | 40 to 74 | 14 to 25 | 44 to 74 | 14 to 23 |
 
+On an NVIDIA L4 (Ada, 72 W, CUDA 13.2), one pair, adaptive defaults (7 layers), medians under sustained load: 5.6 ms in
+FP16 and 12.7 ms in FP32 (6.1 and 13.2 before the kernels were tuned for it).
+
 In Chrome on the M5 Pro, a pair of the demo's sample set takes 71 ms in FP32 and 49 ms in FP16 at fixed depth,
 38 and 28 ms with the adaptive defaults (medians; 33 and 22 ms on one pair since the last speed-up, 38 and 26 before it). As in the original, stopping early on images of different
 places lets through more stray matches than running all layers (39 against 18 on the pair above); they are
@@ -43,7 +46,8 @@ pair, adaptive defaults:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 38 | 26 | 11 | 91 | 4 | 250 | 16 | 63 | 12 | 83 | 9 | 111 | 5 | 200 |
 
-CUDA on the RTX 2070 Max-Q, the rest on the M5 Pro (WebGPU natively, through Dawn). In Chrome on the M5 Pro a pair
+CUDA on the RTX 2070 Max-Q, the rest on the M5 Pro (WebGPU natively, through Dawn). An NVIDIA L4 takes 5.1 ms in
+FP32 and 2.8 ms in FP16 (medians under sustained load). In Chrome on the M5 Pro a pair
 of the demo's sample set takes 23 ms in FP32 and 19 ms in FP16.
 
 ### On an x86-64 CPU
@@ -143,6 +147,10 @@ On an RTX 2070 Max-Q laptop (CUDA 13.2, PyTorch 2.15):
 | 384, 9 | 146 | 6.8 | 249 | 4.0 | 56 | 18 | 97 | 10 |
 | Describe, 512 | 36 | 28 images/s | 54 | 19 images/s | 14 | 71 images/s | 54 | 19 images/s |
 | Describe, 384 | 21 | 48 images/s | 31 | 32 images/s | 8 | 125 images/s | 31 | 32 images/s |
+
+On an NVIDIA L4 (Ada, 72 W, CUDA 13.2), 512 px and 9 layers, a pair takes 136 ms in FP32 and 53 ms in FP16, and
+describing an image 16 and 8 ms. These are medians under sustained load, where the L4 runs at its power limit, not
+best of 8, and were taken with random weights of FlexGlue's shapes.
 
 WebGPU is native Dawn (using WebGPU subgroups and, in FP32, Dawn's `chromium_experimental_subgroup_matrix`
 extension where supported; in Chrome on the same M5 Pro a pair takes 500 ms in FP32 and 335 ms in FP16 at 512 px
